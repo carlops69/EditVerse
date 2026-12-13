@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { useAppStore, useElectron } from '../store';
 import { createPhotoProjectFromFile } from '../lib/mediaImport';
+import { getBoundCode, eventCode } from '../lib/shortcuts';
 import { useToast } from '../components/ui/ToastContainer';
 import { useLoader } from '../components/ui/Loader';
 import { 
@@ -145,7 +146,7 @@ export function PhotoEditorPage() {
   const [activeTool, setActiveTool] = useState<'select' | 'crop' | 'rotate' | 'filter' | 'adjust' | 'text' | 'draw' | 'sticker'>('select');
   const [canvasScale, setCanvasScale] = useState(1);
   const [canvasOffset, setCanvasOffset] = useState({ x: 0, y: 0 });
-  const [history, setHistory] = useState<{imageData: string, width: number, height: number}[]>([]);
+  const [history, setHistory] = useState<{imageData: string, width: number, height: number, drawPaths?: DrawPath[]}[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   
   // Crop
@@ -182,14 +183,10 @@ export function PhotoEditorPage() {
   const [isAddingText, setIsAddingText] = useState(false);
   
   // Dibujo
-  const [drawPaths, setDrawPaths] = useState<Array<{
-    id: string;
-    points: {x: number, y: number}[];
-    color: string;
-    size: number;
-    opacity: number;
-    style?: 'pen' | 'marker' | 'neon';
-  }>>([]);
+  type DrawPath = { id: string; points: {x: number, y: number}[]; color: string; size: number; opacity: number; style?: 'pen' | 'marker' | 'neon' };
+  const [drawPaths, setDrawPaths] = useState<DrawPath[]>([]);
+  const drawPathsRef = useRef<DrawPath[]>([]);
+  useEffect(() => { drawPathsRef.current = drawPaths; }, [drawPaths]);
   const [drawColor, setDrawColor] = useState('#000000');
   const [drawSize, setDrawSize] = useState(5);
   const [drawOpacity, setDrawOpacity] = useState(1);
@@ -217,8 +214,14 @@ export function PhotoEditorPage() {
   // Referencias
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const canvasScrollRef = useRef<HTMLDivElement>(null);
+  const [spacePan, setSpacePan] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const stickerInputRef = useRef<HTMLInputElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
+  const stickerImgCacheRef = useRef(new Map<string, HTMLImageElement>());
+  const lastFitProjectRef = useRef<string | null>(null);
+  const initializedProjectRef = useRef<string | null>(null);
 
   // Imagen actual
   const currentImage = useMemo(() => {
@@ -226,8 +229,13 @@ export function PhotoEditorPage() {
     return currentPhotoProject.imageData;
   }, [currentPhotoProject]);
 
-  // Inicializar canvas cuando cambia la imagen
+  // Inicializar canvas SOLO al cambiar de proyecto. Guardar en el historial
+  // actualiza el store (y por tanto currentImage), pero NO debe reiniciar
+  // el estado local: eso borraba deshacer/rehacer tras cada edición.
   useEffect(() => {
+    if (!currentPhotoProject?.id) return;
+    if (initializedProjectRef.current === currentPhotoProject.id) return;
+    initializedProjectRef.current = currentPhotoProject.id;
     if (currentImage && canvasRef.current) {
       const img = document.createElement('img');
       img.onload = () => {
@@ -239,7 +247,7 @@ export function PhotoEditorPage() {
         ctx.drawImage(img, 0, 0);
         
         // Reset estado
-        setHistory([{ imageData: currentImage, width: img.width, height: img.height }]);
+        setHistory([{ imageData: currentImage, width: img.width, height: img.height, drawPaths: [] }]);
         setHistoryIndex(0);
         setCropRect({ x: 0, y: 0, width: img.width, height: img.height });
         setIsCropping(false);
@@ -250,12 +258,18 @@ export function PhotoEditorPage() {
         setTextElements([]);
         setDrawPaths([]);
         setStickers([]);
-        fitCanvasToWrapper();
+        // Ajustar el zoom solo al cambiar de proyecto: este efecto también
+        // corre tras cada guardado en el historial (rotar, dibujar, aplicar
+        // ajustes...) y antes reajustaba la vista en cada edición.
+        if (lastFitProjectRef.current !== currentPhotoProject?.id) {
+          lastFitProjectRef.current = currentPhotoProject?.id ?? null;
+          fitCanvasToWrapper();
+        }
       };
       img.src = currentImage;
       imageRef.current = img;
     }
-  }, [currentImage]);
+  }, [currentPhotoProject?.id]);
 
   // Ajustar canvas al wrapper
   const fitCanvasToWrapper = useCallback(() => {
@@ -405,8 +419,8 @@ export function PhotoEditorPage() {
             }
           }
           if (adj.grain > 0) {
-            const hash = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-            const noise = (hash - Math.floor(hash) - 0.5) * adj.grain * 2.55;
+            const hsh = ((x * 374761393 + y * 668265263) ^ ((x * 374761393 + y * 668265263) >> 13)) >>> 0;
+            const noise = (hsh / 4294967295 - 0.5) * adj.grain * 2.55;
             r += noise; g += noise; b += noise;
           }
           data[idx] = r;
@@ -420,7 +434,12 @@ export function PhotoEditorPage() {
     // Dibujar paths de dibujo
     drawPaths.forEach(path => {
       if (path.points.length < 2) return;
-      ctx.strokeStyle = drawMode === 'eraser' ? 'rgba(0,0,0,0)' : path.color;
+      if (path.color === 'rgba(0,0,0,0)') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = '#000';
+      } else {
+        ctx.strokeStyle = path.color;
+      }
       ctx.globalAlpha = path.opacity;
       ctx.lineWidth = path.size;
       ctx.lineCap = 'round';
@@ -438,11 +457,17 @@ export function PhotoEditorPage() {
       ctx.stroke();
       ctx.globalAlpha = 1;
       ctx.shadowBlur = 0;
+      ctx.globalCompositeOperation = 'source-over';
     });
     
     // Dibujar path actual
     if (currentPath.length >= 2) {
-      ctx.strokeStyle = drawMode === 'eraser' ? 'rgba(0,0,0,0)' : drawColor;
+      if (drawMode === 'eraser') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = '#000';
+      } else {
+        ctx.strokeStyle = drawColor;
+      }
       ctx.globalAlpha = drawOpacity;
       ctx.lineWidth = drawSize;
       ctx.lineCap = 'round';
@@ -459,12 +484,20 @@ export function PhotoEditorPage() {
       }
       ctx.stroke();
       ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.shadowBlur = 0;
     }
-    
-    // Dibujar stickers
+
+    // Dibujar stickers (imágenes cacheadas: decodificar una vez por sticker)
     stickers.forEach(sticker => {
-      const stickerImg = document.createElement('img');
-      stickerImg.src = sticker.imageData;
+      let stickerImg = stickerImgCacheRef.current.get(sticker.id);
+      if (!stickerImg) {
+        stickerImg = document.createElement('img');
+        stickerImg.src = sticker.imageData;
+        stickerImg.onload = () => redrawCanvas();
+        stickerImgCacheRef.current.set(sticker.id, stickerImg);
+      }
+      if (!stickerImg.complete || stickerImg.naturalWidth === 0) return;
       ctx.save();
       ctx.translate(sticker.x + sticker.width * sticker.scale / 2, sticker.y + sticker.height * sticker.scale / 2);
       ctx.rotate(sticker.rotation * Math.PI / 180);
@@ -527,39 +560,8 @@ export function PhotoEditorPage() {
       ctx.restore();
     });
     
-    // Dibujar área de recorte
-    if (isCropping) {
-      ctx.strokeStyle = '#0ea5e9';
-      ctx.lineWidth = 2 / canvasScale;
-      ctx.setLineDash([10 / canvasScale, 10 / canvasScale]);
-      ctx.strokeRect(cropRect.x, cropRect.y, cropRect.width, cropRect.height);
-      ctx.setLineDash([]);
-      if (showGrid) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.7)';
-        ctx.lineWidth = 1 / canvasScale;
-        ctx.beginPath();
-        for (let i = 1; i <= 2; i++) {
-          ctx.moveTo(cropRect.x + (cropRect.width * i) / 3, cropRect.y);
-          ctx.lineTo(cropRect.x + (cropRect.width * i) / 3, cropRect.y + cropRect.height);
-          ctx.moveTo(cropRect.x, cropRect.y + (cropRect.height * i) / 3);
-          ctx.lineTo(cropRect.x + cropRect.width, cropRect.y + (cropRect.height * i) / 3);
-        }
-        ctx.stroke();
-      }
-      
-      // Esquinas
-      const handleSize = 10 / canvasScale;
-      const corners = [
-        { x: cropRect.x, y: cropRect.y },
-        { x: cropRect.x + cropRect.width, y: cropRect.y },
-        { x: cropRect.x, y: cropRect.y + cropRect.height },
-        { x: cropRect.x + cropRect.width, y: cropRect.y + cropRect.height },
-      ];
-      corners.forEach(corner => {
-        ctx.fillStyle = '#0ea5e9';
-        ctx.fillRect(corner.x - handleSize/2, corner.y - handleSize/2, handleSize, handleSize);
-      });
-    }
+    // (El marco de recorte es solo UI DOM: CropOverlay. No se dibuja en el canvas para que nunca se hornee en exports/historial.)
+
   }, [activeFilter, filterIntensity, adjustments, drawPaths, currentPath, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, isCropping, cropRect, canvasScale, fineAngle, showGrid]);
 
   // Guardar en historial
@@ -567,10 +569,11 @@ export function PhotoEditorPage() {
     if (!canvasRef.current) return;
     const dataUrl = canvasRef.current.toDataURL('image/png');
     const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push({ imageData: dataUrl, width: canvasRef.current.width, height: canvasRef.current.height });
-    if (newHistory.length > 50) newHistory.shift();
+    newHistory.push({ imageData: dataUrl, width: canvasRef.current.width, height: canvasRef.current.height, drawPaths: drawPathsRef.current });
+    if (newHistory.length > 20) newHistory.shift();
     setHistory(newHistory);
     setHistoryIndex(newHistory.length - 1);
+    window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: true }));
     
     // También actualizar el store
     if (currentPhotoProject) {
@@ -593,6 +596,10 @@ export function PhotoEditorPage() {
           ctx.drawImage(img, 0, 0);
           imageRef.current = img;
           setFineAngle(0);
+          if (state.drawPaths) {
+            drawPathsRef.current = state.drawPaths;
+            setDrawPaths(state.drawPaths);
+          }
           redrawCanvas();
         }
       };
@@ -614,6 +621,10 @@ export function PhotoEditorPage() {
           ctx.drawImage(img, 0, 0);
           imageRef.current = img;
           setFineAngle(0);
+          if (state.drawPaths) {
+            drawPathsRef.current = state.drawPaths;
+            setDrawPaths(state.drawPaths);
+          }
           redrawCanvas();
         }
       };
@@ -624,12 +635,35 @@ export function PhotoEditorPage() {
   // Event listeners globales
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+      const target = e.target as HTMLElement | null;
+      const inField = !!target?.closest?.('input, textarea, select');
+      const code = eventCode(e);
+      if ((e.ctrlKey || e.metaKey) && code === 'KeyO') { e.preventDefault(); fileInputRef.current?.click(); }
+      if ((e.ctrlKey || e.metaKey) && code === 'KeyS') { e.preventDefault(); saveProject(); }
+      if ((e.ctrlKey || e.metaKey) && code === 'KeyE') { e.preventDefault(); exportImage(); }
+      if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const sc = useAppStore.getState().settings.shortcuts;
+        const bound = (id: string) => getBoundCode(sc, id);
+        if (code === bound('photo.tool.select')) setActiveTool('select');
+        else if (code === bound('photo.tool.crop')) setActiveTool('crop');
+        else if (code === bound('photo.tool.rotate')) setActiveTool('rotate');
+        else if (code === bound('photo.tool.filter')) setActiveTool('filter');
+        else if (code === bound('photo.tool.adjust')) setActiveTool('adjust');
+        else if (code === bound('photo.tool.text')) setActiveTool('text');
+        else if (code === bound('photo.tool.draw')) setActiveTool('draw');
+        else if (code === bound('photo.tool.sticker')) setActiveTool('sticker');
+        else if (code === bound('photo.brush.smaller')) setDrawSize((s) => Math.max(1, s - 2));
+        else if (code === bound('photo.brush.bigger')) setDrawSize((s) => Math.min(50, s + 2));
+        else if (code === 'Space' && !e.repeat && !target?.closest?.('button')) { e.preventDefault(); setSpacePan(true); }
+      }
+      // Escribiendo en un campo: las teclas son del campo (texto, Supr, Ctrl+Z nativos)
+      if (inField) return;
+      if ((e.ctrlKey || e.metaKey) && code === 'KeyZ') {
         if (e.shiftKey) redo();
         else undo();
         e.preventDefault();
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'y') {
+      if ((e.ctrlKey || e.metaKey) && code === 'KeyY') {
         redo();
         e.preventDefault();
       }
@@ -645,7 +679,11 @@ export function PhotoEditorPage() {
       }
     };
     
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (eventCode(e) === 'Space') setSpacePan(false);
+    };
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('resize', fitCanvasToWrapper);
     
     // Escuchar eventos del menú
@@ -673,6 +711,7 @@ export function PhotoEditorPage() {
     
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('resize', fitCanvasToWrapper);
       window.removeEventListener('photo:new-project', handleNewProject as EventListener);
       window.removeEventListener('photo:open-project', handleOpenProject as EventListener);
@@ -690,50 +729,101 @@ export function PhotoEditorPage() {
     return () => cancelAnimationFrame(id);
   }, [redrawCanvas]);
 
+  // Aviso de cambios sin guardar (App pregunta al cerrar); se omite la
+  // primera pasada tras cargar un proyecto (los resets no ensucian)
+  const savedStateRef = useRef('');
+  const lastLoadedPidRef = useRef<string | null>(null);
+  const photoStateHash = () =>
+    JSON.stringify({
+      h: historyIndex,
+      a: adjustments,
+      f: activeFilter,
+      fi: filterIntensity,
+      t: textElements,
+      d: drawPaths.map((pth) => [pth.id, pth.points.length]),
+      s: stickers.map((s) => [s.id, s.x, s.y, s.scale, s.rotation, s.opacity, s.flipH]),
+      fa: fineAngle,
+    });
+  useEffect(() => {
+    const pid = currentPhotoProject?.id;
+    if (!pid) return;
+    if (lastLoadedPidRef.current !== pid) {
+      lastLoadedPidRef.current = pid;
+      savedStateRef.current = photoStateHash();
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: photoStateHash() !== savedStateRef.current }));
+  }, [adjustments, activeFilter, filterIntensity, textElements, drawPaths, stickers, fineAngle, historyIndex, currentPhotoProject?.id]);
+
+  // Zoom con Ctrl+rueda sobre el lienzo (Photoshop)
+  useEffect(() => {
+    const el = canvasScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setCanvasScale((s) => Math.max(0.05, Math.min(4, s * (e.deltaY < 0 ? 1.1 : 0.9))));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [currentPhotoProject]);
+
   // Handlers de herramientas
   const handleRotate = (direction: 'left' | 'right') => {
     if (!canvasRef.current || !imageRef.current) return;
     setFineAngle(0); // el canvas ya incluye la rotación fina: no reaplicarla
-    
+
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d')!;
-    const img = imageRef.current;
-    
+    // Hornear el canvas actual completo (ajustes, textos, dibujo, stickers),
+    // no solo la imagen base
+    const src = document.createElement('canvas');
+    src.width = canvas.width;
+    src.height = canvas.height;
+    src.getContext('2d')!.drawImage(canvas, 0, 0);
+
     const newWidth = canvas.height;
     const newHeight = canvas.width;
-    
+
     canvas.width = newWidth;
     canvas.height = newHeight;
-    
+
     ctx.translate(newWidth / 2, newHeight / 2);
     ctx.rotate(direction === 'left' ? -Math.PI / 2 : Math.PI / 2);
-    ctx.drawImage(img, -img.height / 2, -img.width / 2);
+    ctx.drawImage(src, -src.height / 2, -src.width / 2);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    
+
     imageRef.current = canvas;
-    fitCanvasToWrapper();
+    // Sin fitCanvasToWrapper: el zoom se mantiene donde el usuario lo tenga
     saveToHistory();
   };
 
   const handleFlip = (direction: 'horizontal' | 'vertical') => {
     if (!canvasRef.current || !imageRef.current) return;
     setFineAngle(0); // el canvas ya incluye la rotación fina: no reaplicarla
-    
+
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d')!;
-    const img = imageRef.current;
-    
+    // Hornear el canvas actual completo, no solo la imagen base
+    const src = document.createElement('canvas');
+    src.width = canvas.width;
+    src.height = canvas.height;
+    src.getContext('2d')!.drawImage(canvas, 0, 0);
+
     ctx.save();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (direction === 'horizontal') {
       ctx.scale(-1, 1);
-      ctx.drawImage(img, -canvas.width, 0);
+      ctx.drawImage(src, -canvas.width, 0);
     } else {
       ctx.scale(1, -1);
-      ctx.drawImage(img, 0, -canvas.height);
+      ctx.drawImage(src, 0, -canvas.height);
     }
     ctx.restore();
-    
+
     imageRef.current = canvas;
+    // Sin reajustar el zoom (saveToHistory no lo toca; fitCanvasToWrapper sí)
     saveToHistory();
   };
 
@@ -922,6 +1012,7 @@ export function PhotoEditorPage() {
           
           await electronAPI.writeFile(result.filePath, JSON.stringify(projectData));
           showToast({ type: 'success', title: t('toast.saved') });
+          savedStateRef.current = photoStateHash(); window.dispatchEvent(new CustomEvent('editverse:saved'));
         }
       }
     } catch (error) {
@@ -964,6 +1055,7 @@ export function PhotoEditorPage() {
           
           await electronAPI.writeFile(result.filePath, base64, 'base64');
           showToast({ type: 'success', title: t('toast.exported') });
+          savedStateRef.current = photoStateHash(); window.dispatchEvent(new CustomEvent('editverse:saved'));
         }
       }
     } catch (error) {
@@ -988,6 +1080,39 @@ export function PhotoEditorPage() {
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
+    if (spacePan) {
+      const el = canvasScrollRef.current;
+      if (el) {
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const sl = el.scrollLeft;
+        const st = el.scrollTop;
+        const move = (ev: PointerEvent) => {
+          el.scrollLeft = sl - (ev.clientX - startX);
+          el.scrollTop = st - (ev.clientY - startY);
+        };
+        const up = () => {
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+      }
+      return;
+    }
+    if (e.altKey && activeTool === 'draw') {
+      const coords = getCanvasCoords(e);
+      const ctx = canvasRef.current?.getContext('2d');
+      if (ctx && canvasRef.current) {
+        const px = ctx.getImageData(
+          Math.max(0, Math.min(canvasRef.current.width - 1, Math.floor(coords.x))),
+          Math.max(0, Math.min(canvasRef.current.height - 1, Math.floor(coords.y))),
+          1, 1
+        ).data;
+        setDrawColor(`#${[px[0], px[1], px[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`);
+      }
+      return;
+    }
     if (activeTool !== 'draw') return;
     const coords = getCanvasCoords(e);
     setCurrentPath([coords]);
@@ -1004,14 +1129,11 @@ export function PhotoEditorPage() {
   const handlePointerUp = () => {
     if (!isDrawing || activeTool !== 'draw') return;
     if (currentPath.length >= 2) {
-      setDrawPaths(prev => [...prev, {
-        id: `path-${Date.now()}`,
-        points: currentPath,
-        color: drawMode === 'eraser' ? 'rgba(0,0,0,0)' : drawColor,
-        style: drawMode === 'eraser' ? undefined : brushStyle,
-        size: drawSize,
-        opacity: drawOpacity,
-      }]);
+      const newPath: DrawPath = drawMode === 'eraser'
+        ? { id: `path-${Date.now()}`, points: currentPath, color: 'rgba(0,0,0,0)', size: drawSize, opacity: 1 }
+        : { id: `path-${Date.now()}`, points: currentPath, color: drawColor, style: brushStyle, size: drawSize, opacity: drawOpacity };
+      drawPathsRef.current = [...drawPathsRef.current, newPath];
+      setDrawPaths(drawPathsRef.current);
       saveToHistory();
     }
     setCurrentPath([]);
@@ -1244,7 +1366,7 @@ export function PhotoEditorPage() {
         </div>
 
       {/* Canvas principal */}
-      <div className="flex-1 flex items-center justify-center overflow-auto bg-gray-200 dark:bg-gray-800 p-4">
+      <div ref={canvasScrollRef} className="flex-1 flex items-center justify-center overflow-auto bg-gray-200 dark:bg-gray-800 p-4">
         <div 
           ref={wrapperRef} 
           className="canvas-wrapper checkerboard-dark"
@@ -1252,6 +1374,7 @@ export function PhotoEditorPage() {
             width: canvasRef.current ? canvasRef.current.width * canvasScale : 'auto',
             height: canvasRef.current ? canvasRef.current.height * canvasScale : 'auto',
             transformOrigin: 'top left',
+            cursor: spacePan ? 'grab' : undefined,
           }}
           onClick={handleCanvasClick}
           onPointerDown={handlePointerDown}
@@ -1275,9 +1398,12 @@ export function PhotoEditorPage() {
               cropRect={cropRect}
               canvasScale={canvasScale}
               onChange={setCropRect}
-              aspectRatio={cropAspect === 'free' ? null : 
-                cropAspect === '1:1' ? 1 : 
-                cropAspect === '4:5' ? 4/5 : 
+              showGrid={showGrid}
+              aspectRatio={cropAspect === 'free' ? null :
+                cropAspect === '1:1' ? 1 :
+                cropAspect === '4:5' ? 4/5 :
+                cropAspect === '3:2' ? 3/2 :
+                cropAspect === '2:3' ? 2/3 :
                 cropAspect === '16:9' ? 16/9 : 9/16}
             />
           )}
@@ -1787,12 +1913,19 @@ export function PhotoEditorPage() {
               >
                 <label className="cursor-pointer">
                   <input
+                    ref={stickerInputRef}
                     type="file"
                     accept="image/*"
                     onChange={handleStickerFileSelect}
                     className="hidden"
                   />
-                  <button className="w-full btn-secondary justify-center gap-2">
+                  <button
+                    className="w-full btn-secondary justify-center gap-2"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      stickerInputRef.current?.click();
+                    }}
+                  >
                     <Plus className="w-4 h-4" />
                     Agregar sticker
                   </button>
@@ -1894,12 +2027,14 @@ function CropOverlay({
   cropRect, 
   canvasScale, 
   onChange, 
-  aspectRatio 
+  aspectRatio,
+  showGrid,
 }: { 
   cropRect: { x: number; y: number; width: number; height: number };
   canvasScale: number;
   onChange: (rect: { x: number; y: number; width: number; height: number }) => void;
   aspectRatio: number | null;
+  showGrid?: boolean;
 }) {
   const [dragging, setDragging] = useState<{ type: 'move' | 'corner'; corner?: string; startX: number; startY: number; startRect: typeof cropRect } | null>(null);
   
@@ -1968,41 +2103,48 @@ function CropOverlay({
     }
   }, [dragging]);
   
+  const s = canvasScale;
   const corners = [
-    { name: 'tl', x: cropRect.x, y: cropRect.y, cursor: 'nwse-resize' },
-    { name: 'tr', x: cropRect.x + cropRect.width, y: cropRect.y, cursor: 'nesw-resize' },
-    { name: 'bl', x: cropRect.x, y: cropRect.y + cropRect.height, cursor: 'nesw-resize' },
-    { name: 'br', x: cropRect.x + cropRect.width, y: cropRect.y + cropRect.height, cursor: 'nwse-resize' },
+    { name: 'tl', x: 0, y: 0, cursor: 'nwse-resize' },
+    { name: 'tr', x: cropRect.width, y: 0, cursor: 'nesw-resize' },
+    { name: 'bl', x: 0, y: cropRect.height, cursor: 'nesw-resize' },
+    { name: 'br', x: cropRect.width, y: cropRect.height, cursor: 'nwse-resize' },
   ];
-  
+
   return (
-    <div
-      className="absolute inset-0 pointer-events-none"
-      onMouseDown={(e) => handleMouseDown(e, 'move')}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-    >
-      {/* Áreas oscurecidas */}
-      <div className="absolute inset-0 bg-black/50" style={{ clipPath: `polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${cropRect.x}px ${cropRect.y}px, ${cropRect.x + cropRect.width}px ${cropRect.y}px, ${cropRect.x + cropRect.width}px ${cropRect.y + cropRect.height}px, ${cropRect.x}px ${cropRect.y + cropRect.height}px)` }} />
-      
-      {/* Borde del recorte */}
-      <div 
-        className="absolute border-2 border-primary-500 pointer-events-auto"
+    <div className="pointer-events-none absolute inset-0">
+      {/* Zonas oscurecidas fuera del recorte (4 franjas, hueco limpio) */}
+      <div className="absolute left-0 right-0 top-0 bg-black/50" style={{ height: cropRect.y * s }} />
+      <div className="absolute bottom-0 left-0 right-0 bg-black/50" style={{ height: `calc(100% - ${(cropRect.y + cropRect.height) * s}px)` }} />
+      <div className="absolute left-0 bg-black/50" style={{ top: cropRect.y * s, width: cropRect.x * s, height: cropRect.height * s }} />
+      <div className="absolute right-0 bg-black/50" style={{ top: cropRect.y * s, width: `calc(100% - ${(cropRect.x + cropRect.width) * s}px)`, height: cropRect.height * s }} />
+
+      {/* Caja de recorte (coordenadas de imagen multiplicadas por el zoom) */}
+      <div
+        className="pointer-events-auto absolute border-2 border-primary-500"
         style={{
-          left: cropRect.x,
-          top: cropRect.y,
-          width: cropRect.width,
-          height: cropRect.height,
+          left: cropRect.x * s,
+          top: cropRect.y * s,
+          width: cropRect.width * s,
+          height: cropRect.height * s,
         }}
         onMouseDown={(e) => handleMouseDown(e, 'move')}
       >
+        {showGrid && (
+          <>
+            <div className="absolute bottom-0 top-0 w-px bg-white/70" style={{ left: '33.333%' }} />
+            <div className="absolute bottom-0 top-0 w-px bg-white/70" style={{ left: '66.666%' }} />
+            <div className="absolute left-0 right-0 h-px bg-white/70" style={{ top: '33.333%' }} />
+            <div className="absolute left-0 right-0 h-px bg-white/70" style={{ top: '66.666%' }} />
+          </>
+        )}
         {corners.map(corner => (
           <div
             key={corner.name}
-            className="absolute w-4 h-4 bg-primary-500 border-2 border-white rounded-sm -translate-x-1/2 -translate-y-1/2 pointer-events-auto"
+            className="pointer-events-auto absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-sm border-2 border-white bg-primary-500"
             style={{
-              left: corner.x,
-              top: corner.y,
+              left: corner.x * s,
+              top: corner.y * s,
               cursor: corner.cursor,
             }}
             onMouseDown={(e) => handleMouseDown(e, 'corner', corner.name)}

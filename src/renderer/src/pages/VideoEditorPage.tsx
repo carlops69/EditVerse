@@ -9,6 +9,7 @@ import {
   dataUrlFromBase64,
   mimeFromExtension,
 } from '../lib/mediaImport';
+import { getBoundCode, eventCode } from '../lib/shortcuts';
 import type { VideoTextElement } from '../store';
 import { useToast } from '../components/ui/ToastContainer';
 import { useLoader } from '../components/ui/Loader';
@@ -186,6 +187,7 @@ export function VideoEditorPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioFileInputRef = useRef<HTMLInputElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
+  const timelineScrollRef = useRef<HTMLDivElement>(null);
 
   const totalDuration = useMemo(() => {
     const maxEnd = Math.max(
@@ -322,13 +324,37 @@ export function VideoEditorPage() {
     }
   }, [timelinePosition, isPlaying, previewClip, previewAudioClip]);
 
+  // Hash del estado guardable (para el aviso de cierre sin guardar)
+  const clipsHash = useCallback(
+    (cs: VideoClip[], as: AudioClip[], ts: TimelineTrack[], tx: VideoTextElement[]) =>
+      JSON.stringify({
+        c: cs.map((c) => [c.id, c.startTime, c.endTime, c.inPoint, c.outPoint, c.speed, c.volume, c.muted, c.opacity, c.rotation, c.flipH, c.flipV, c.transform, c.colorGrade]),
+        a: as.map((c) => [c.id, c.startTime, c.endTime, c.inPoint, c.outPoint, c.volume, c.muted, c.fadeIn, c.fadeOut]),
+        t: ts.map((x) => [x.id, x.visible, x.locked, x.volume]),
+        x: tx.map((x) => [x.id, x.text, x.start, x.end, x.x, x.y, x.size, x.color, x.opacity]),
+      }),
+    []
+  );
+  const savedHashRef = useRef('');
+  const savedHashPidRef = useRef<string | null>(null);
+
   // ===== EFECTOS =====
   useEffect(() => {
+    const currentVideoProject = useAppStore.getState().currentVideoProject;
     if (currentVideoProject) {
       setClips(currentVideoProject.videoClips || []);
       setAudioClips(currentVideoProject.audioClips || []);
       setTracks(currentVideoProject.tracks || tracks);
       setTextElementsV(currentVideoProject.textElements || []);
+      if (savedHashPidRef.current !== currentVideoProject.id) {
+        savedHashPidRef.current = currentVideoProject.id;
+        savedHashRef.current = clipsHash(
+          currentVideoProject.videoClips || [],
+          currentVideoProject.audioClips || [],
+          currentVideoProject.tracks || tracks,
+          currentVideoProject.textElements || []
+        );
+      }
       if (currentVideoProject.videoClips?.[0]) {
         setSelectedClipId(currentVideoProject.videoClips[0].id);
       }
@@ -376,7 +402,7 @@ export function VideoEditorPage() {
       setTextElementsV([]);
       setSelectedClipId(null);
     }
-  }, [currentVideoProject]);
+  }, [currentVideoProject?.id]);
 
   const syncedProjectRef = useRef<string | null>(null);
   useEffect(() => {
@@ -385,6 +411,7 @@ export function VideoEditorPage() {
       syncedProjectRef.current = null;
       return;
     }
+    if (!useAppStore.getState().settings.autoSave) return;
     if (syncedProjectRef.current !== project.id) {
       syncedProjectRef.current = project.id;
       return;
@@ -402,6 +429,14 @@ export function VideoEditorPage() {
     });
   }, [clips, audioClips, tracks, textElementsV, updateVideoProject]);
 
+  // Aviso de cambios sin guardar frente al baseline guardado/cargado
+  useEffect(() => {
+    if (!currentVideoProject) return;
+    if (savedHashPidRef.current !== currentVideoProject.id) return;
+    const h = clipsHash(clips, audioClips, tracks, textElementsV);
+    window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: h !== savedHashRef.current }));
+  }, [clips, audioClips, tracks, textElementsV, clipsHash, currentVideoProject]);
+
   // Base de reproducción: el bucle rAF calcula la posición desde aquí y los
   // seeks la actualizan, así saltar durante la reproducción se respeta.
   const timelinePositionRef = useRef(0);
@@ -409,6 +444,8 @@ export function VideoEditorPage() {
   useEffect(() => {
     timelinePositionRef.current = timelinePosition;
   }, [timelinePosition]);
+  const totalDurationRef = useRef(0);
+  totalDurationRef.current = totalDuration;
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -444,36 +481,51 @@ export function VideoEditorPage() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const code = eventCode(e);
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      
-      switch (e.code) {
+
+      // Atajos reprogramables (Ajustes > Atajos)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const sc = useAppStore.getState().settings.shortcuts;
+        const bound = (id: string) => getBoundCode(sc, id);
+        const sel = selectedClip;
+        if (code === bound('video.frameBack')) { e.preventDefault(); stepFrame(-1); return; }
+        if (code === bound('video.frameFwd')) { e.preventDefault(); stepFrame(1); return; }
+        if (code === bound('video.back10')) { e.preventDefault(); stepFrame(-10); return; }
+        if (code === bound('video.fwd10')) { e.preventDefault(); stepFrame(10); return; }
+        if (code === bound('video.back1s')) { seekTo(timelinePositionRef.current - 1); return; }
+        if (code === bound('video.fwd1s')) { seekTo(timelinePositionRef.current + 1); return; }
+        if (code === bound('video.pause')) { if (isPlaying) togglePlay(); return; }
+        if (code === bound('video.home')) { e.preventDefault(); seekTo(0); return; }
+        if (code === bound('video.end')) { e.preventDefault(); seekTo(totalDurationRef.current); return; }
+        if (code === bound('video.tool.select')) { setActiveTool('select'); return; }
+        if (code === bound('video.tool.trim')) { setActiveTool('trim'); return; }
+        if (code === bound('video.tool.split')) { setActiveTool('split'); return; }
+        if (code === bound('video.tool.slip')) { setActiveTool('slip'); return; }
+        if (code === bound('video.splitAtPlayhead')) { splitAtPlayhead(); return; }
+        if (code === bound('video.snap')) { setSnapEnabled((s) => !s); return; }
+        if (code === bound('video.delete')) { if (selectedClipId) deleteSelectedClip(); return; }
+        if (code === bound('video.trimIn') && sel && timelinePositionRef.current > sel.startTime && timelinePositionRef.current < sel.endTime) {
+          const inP = Math.max(0, Math.min(sel.duration, sel.inPoint + (timelinePositionRef.current - sel.startTime)));
+          if ('transform' in sel) updateClip(sel.id, { startTime: timelinePositionRef.current, inPoint: inP });
+          else updateAudioClip(sel.id, { startTime: timelinePositionRef.current, inPoint: inP });
+          return;
+        }
+        if (code === bound('video.trimOut') && sel && timelinePositionRef.current > sel.startTime && timelinePositionRef.current < sel.endTime) {
+          const outP = Math.max(sel.inPoint + 0.1, Math.min(sel.duration, sel.outPoint + (timelinePositionRef.current - sel.endTime)));
+          if ('transform' in sel) updateClip(sel.id, { endTime: timelinePositionRef.current, outPoint: outP });
+          else updateAudioClip(sel.id, { endTime: timelinePositionRef.current, outPoint: outP });
+          return;
+        }
+      }
+
+      switch (code) {
         case 'Space':
           // Con un botón enfocado, Espacio ya lo activa: evitar el doble toggle
           if (e.target instanceof Element && e.target.closest('button')) break;
           e.preventDefault();
           togglePlay();
           break;
-        case 'ArrowLeft':
-          e.preventDefault();
-          stepFrame(-1);
-          break;
-        case 'ArrowRight':
-          e.preventDefault();
-          stepFrame(1);
-          break;
-        case 'ArrowUp':
-          e.preventDefault();
-          stepFrame(-10);
-          break;
-        case 'ArrowDown':
-          e.preventDefault();
-          stepFrame(10);
-          break;
-        case 'KeyV': setActiveTool('select'); break;
-        case 'KeyC': setActiveTool('split'); break;
-        case 'KeyT': setActiveTool('trim'); break;
-        case 'KeyB': setActiveTool('slip'); break;
-        case 'KeyP': setActiveTool('pen'); break;
         case 'Equal':
           if (e.ctrlKey || e.metaKey) { e.preventDefault(); setTimelineScale(s => Math.min(s * 1.2, 500)); }
           break;
@@ -482,10 +534,6 @@ export function VideoEditorPage() {
           break;
         case 'Digit0':
           if (e.ctrlKey || e.metaKey) { e.preventDefault(); setTimelineScale(100); }
-          break;
-        case 'Delete':
-        case 'Backspace':
-          if (selectedClipId) deleteSelectedClip();
           break;
         case 'KeyZ':
           if (e.ctrlKey || e.metaKey) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
@@ -501,7 +549,21 @@ export function VideoEditorPage() {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, selectedClipId, isPlaying, timelinePosition, totalDuration]);
+  }, [activeTool, selectedClipId, isPlaying]);
+
+  // Zoom del timeline con Ctrl+rueda
+  useEffect(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setTimelineScale((s) => Math.max(10, Math.min(500, s * (e.deltaY < 0 ? 1.1 : 0.9))));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   // ===== FUNCIONES =====
   const togglePlay = () => {
@@ -520,7 +582,7 @@ export function VideoEditorPage() {
 
   const stepFrame = (frames: number) => {
     const frameDuration = 1 / 30;
-    const newPos = Math.max(0, Math.min(totalDuration, timelinePositionRef.current + frames * frameDuration));
+    const newPos = Math.max(0, Math.min(totalDurationRef.current, timelinePositionRef.current + frames * frameDuration));
     timelinePositionRef.current = newPos;
     playBaseRef.current = { time: performance.now(), pos: newPos };
     setTimelinePosition(newPos);
@@ -532,7 +594,7 @@ export function VideoEditorPage() {
   };
 
   const seekTo = (time: number) => {
-    const clamped = Math.max(0, Math.min(time, totalDuration));
+    const clamped = Math.max(0, Math.min(time, totalDurationRef.current));
     timelinePositionRef.current = clamped;
     playBaseRef.current = { time: performance.now(), pos: clamped };
     setTimelinePosition(clamped);
@@ -685,10 +747,18 @@ export function VideoEditorPage() {
   };
 
   const deleteTrack = (trackId: string) => {
-    if (tracks.length <= 1) return;
+    const track = tracks.find(t => t.id === trackId);
+    if (!track || tracks.length <= 1) return;
+    // Ojo: clip.track es el índice DENTRO de su tipo (vídeo: 0,1…; audio: 0,1…),
+    // no la posición global en tracks[] (audio vive tras los vídeos). Se borra
+    // y remapea solo dentro del tipo de la pista eliminada.
+    const sameTypeIndex = tracks.filter(t => t.type === track.type).findIndex(t => t.id === trackId);
     setTracks(prev => prev.filter(t => t.id !== trackId));
-    setClips(prev => prev.filter(c => c.track !== parseInt(trackId.replace('v', '')) - 1));
-    setAudioClips(prev => prev.filter(c => c.track !== parseInt(trackId.replace('a', '')) - 1));
+    if (track.type === 'video') {
+      setClips(prev => prev.filter(c => c.track !== sameTypeIndex).map(c => (c.track > sameTypeIndex ? { ...c, track: c.track - 1 } : c)));
+    } else {
+      setAudioClips(prev => prev.filter(c => c.track !== sameTypeIndex).map(c => (c.track > sameTypeIndex ? { ...c, track: c.track - 1 } : c)));
+    }
   };
 
   const toggleTrackVisibility = (trackId: string) => {
@@ -701,22 +771,31 @@ export function VideoEditorPage() {
 
   const historyRef = useRef<Array<{ clips: VideoClip[]; audioClips: AudioClip[]; tracks: TimelineTrack[] }>>([]);
   const historyIndexRef = useRef(-1);
+  const applyingHistoryRef = useRef(false);
 
-  const pushHistory = () => {
-    const state = { clips, audioClips, tracks };
+  // Historial automático: cada cambio de clips/audio/pistas deja una entrada
+  // (deshacer/rehacer se saltan a sí mismos con la guarda applyingHistoryRef).
+  useEffect(() => {
+    const current = historyRef.current[historyIndexRef.current];
+    if (current && current.clips === clips && current.audioClips === audioClips && current.tracks === tracks) {
+      applyingHistoryRef.current = false;
+      return;
+    }
+    if (applyingHistoryRef.current) return; // batch de undo/redo aún llegando
     historyRef.current = historyRef.current.slice(0, historyIndexRef.current + 1);
-    historyRef.current.push(state);
+    historyRef.current.push({ clips, audioClips, tracks });
     historyIndexRef.current++;
     if (historyRef.current.length > 50) {
       historyRef.current.shift();
       historyIndexRef.current--;
     }
-  };
+  }, [clips, audioClips, tracks]);
 
   const undo = () => {
     if (historyIndexRef.current > 0) {
       historyIndexRef.current--;
       const state = historyRef.current[historyIndexRef.current];
+      applyingHistoryRef.current = true;
       setClips(state.clips);
       setAudioClips(state.audioClips);
       setTracks(state.tracks);
@@ -727,6 +806,7 @@ export function VideoEditorPage() {
     if (historyIndexRef.current < historyRef.current.length - 1) {
       historyIndexRef.current++;
       const state = historyRef.current[historyIndexRef.current];
+      applyingHistoryRef.current = true;
       setClips(state.clips);
       setAudioClips(state.audioClips);
       setTracks(state.tracks);
@@ -744,12 +824,24 @@ export function VideoEditorPage() {
         tracks 
       });
       showToast({ type: 'success', title: 'Proyecto guardado' });
+      savedHashRef.current = clipsHash(clips, audioClips, tracks, textElementsV);
+      window.dispatchEvent(new CustomEvent('editverse:saved'));
       hideLoader();
     } catch (error) {
       hideLoader();
       showToast({ type: 'error', title: 'Error guardando', message: String(error) });
     }
   };
+
+  // El aviso de cierre (App) guarda vía este evento; la ref siempre apunta
+  // al saveProject actual sin re-suscribir el listener.
+  const saveProjectRef = useRef(saveProject);
+  saveProjectRef.current = saveProject;
+  useEffect(() => {
+    const h = () => saveProjectRef.current();
+    window.addEventListener('video:save', h as EventListener);
+    return () => window.removeEventListener('video:save', h as EventListener);
+  }, []);
 
   const handleExport = async (preset: ExportPreset) => {
     if (clips.length === 0 && audioClips.length === 0) {
@@ -850,8 +942,8 @@ export function VideoEditorPage() {
     return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}:${f.toString().padStart(2, '0')}`;
   };
 
-  const pixelToTime = (px: number) => px / timelineScale;
-  const timeToPixel = (time: number) => time * timelineScale;
+  const pixelToTime = useCallback((px: number) => px / timelineScale, [timelineScale]);
+  const timeToPixel = useCallback((time: number) => time * timelineScale, [timelineScale]);
 
   const handleTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -876,6 +968,9 @@ export function VideoEditorPage() {
     });
     return targets;
   };
+
+  // Memoizado: que los items del timeline no se re-rendericen en cada frame
+  const snapTargets = useMemo(() => getSnapTargets(), [clips, audioClips, snapEnabled]);
 
   const splitClip = (clipId: string, time: number) => {
     const clip = clips.find(c => c.id === clipId);
@@ -1139,14 +1234,14 @@ export function VideoEditorPage() {
 
         {/* MONITOR + TRANSPORTE */}
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-gray-950">
-          <div id="ev-monitor" className="flex min-h-0 flex-1 items-center justify-center bg-black p-3">
+          <div id="ev-monitor" className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
             {previewClip?.fileData ? (
-              <div className="relative inline-block max-h-full max-w-full">
+              <div className="relative flex max-h-full max-w-full items-center justify-center">
               <video
                 key={previewClip.id}
                 ref={videoRef}
                 src={previewClip.fileData}
-                className="block max-h-full max-w-full bg-black object-contain"
+                className="block max-h-full max-w-full min-h-0 bg-black object-contain"
                 style={{
                   transform: `translate(${previewClip.transform?.x || 0}px, ${previewClip.transform?.y || 0}px) rotate(${previewClip.rotation || 0}deg) scale(${(previewClip.transform?.scaleX || 1) * (previewClip.flipH ? -1 : 1)}, ${(previewClip.transform?.scaleY || 1) * (previewClip.flipV ? -1 : 1)})`,
                   opacity: previewClip.opacity,
@@ -1190,7 +1285,7 @@ export function VideoEditorPage() {
             )}
             <audio ref={audioRef} src={previewAudioClip?.fileData || undefined} preload="auto" className="hidden" />
           </div>
-          <div className="flex h-11 flex-shrink-0 items-center justify-center gap-1 border-t border-gray-800 bg-gray-900 px-3">
+          <div className="relative z-20 flex h-11 flex-shrink-0 items-center justify-center gap-1 border-t border-gray-800 bg-gray-900 px-3">
             <button onClick={() => seekTo(0)} title="Ir al inicio" className="rounded-lg p-1.5 text-gray-300 hover:bg-gray-700 hover:text-white">
               <SkipBack className="h-4 w-4" />
             </button>
@@ -1456,7 +1551,7 @@ export function VideoEditorPage() {
           </button>
         </div>
 
-        <div className="flex min-h-0 flex-1 overflow-auto">
+        <div ref={timelineScrollRef} className="flex min-h-0 flex-1 overflow-auto">
           <div className="relative" style={{ width: 'max-content', minWidth: '100%' }}>
             {/* Ruler con cabecera de pista alineada */}
             <div className="relative flex h-8 border-b border-gray-700 bg-gray-800">
@@ -1546,7 +1641,7 @@ export function VideoEditorPage() {
                             }}
                               onMove={(newStart) => updateClip(clip.id, { startTime: newStart })}
                               onSlip={(newIn) => updateClip(clip.id, { inPoint: newIn, outPoint: newIn + (clip.outPoint - clip.inPoint) })}
-                              snapTargets={getSnapTargets()}
+                              snapTargets={snapTargets}
                               activeTool={activeTool}
                             />
                           ))
@@ -1565,7 +1660,7 @@ export function VideoEditorPage() {
                               updateAudioClip(clip.id, { startTime: start, endTime: end, inPoint: inP, outPoint: outP });
                             }}
                               onMove={(newStart) => updateAudioClip(clip.id, { startTime: newStart })}
-                              snapTargets={getSnapTargets()}
+                              snapTargets={snapTargets}
                               peaks={peaksById[clip.id] || clip.peaks}
                             />
                           ))}
@@ -1637,23 +1732,23 @@ export function VideoEditorPage() {
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-gray-400 mb-1">Ancho</label>
-                        <input type="number" defaultValue={selectedExportPreset.width} className="input-field w-full" />
+                        <input type="number" value={selectedExportPreset.width} onChange={(e) => setSelectedExportPreset((prev) => ({ ...prev, width: parseInt(e.target.value) || prev.width }))} className="input-field w-full bg-gray-700 text-white" />
                       </div>
                       <div>
                         <label className="block text-gray-400 mb-1">Alto</label>
-                        <input type="number" defaultValue={selectedExportPreset.height} className="input-field w-full" />
+                        <input type="number" value={selectedExportPreset.height} onChange={(e) => setSelectedExportPreset((prev) => ({ ...prev, height: parseInt(e.target.value) || prev.height }))} className="input-field w-full bg-gray-700 text-white" />
                       </div>
                       <div>
                         <label className="block text-gray-400 mb-1">FPS</label>
-                        <input type="number" defaultValue={selectedExportPreset.fps} className="input-field w-full" />
+                        <input type="number" value={selectedExportPreset.fps} onChange={(e) => setSelectedExportPreset((prev) => ({ ...prev, fps: parseInt(e.target.value) || prev.fps }))} className="input-field w-full bg-gray-700 text-white" />
                       </div>
                       <div>
                         <label className="block text-gray-400 mb-1">Bitrate (kbps)</label>
-                        <input type="number" defaultValue={selectedExportPreset.bitrate} className="input-field w-full" />
+                        <input type="number" value={selectedExportPreset.bitrate} onChange={(e) => setSelectedExportPreset((prev) => ({ ...prev, bitrate: parseInt(e.target.value) || prev.bitrate }))} className="input-field w-full bg-gray-700 text-white" />
                       </div>
                       <div>
                         <label className="block text-gray-400 mb-1">Codec</label>
-                        <select defaultValue={selectedExportPreset.codec} className="input-field w-full">
+                        <select value={selectedExportPreset.codec} onChange={(e) => setSelectedExportPreset((prev) => ({ ...prev, codec: e.target.value as ExportPreset['codec'] }))} className="input-field w-full bg-gray-700 text-white">
                           <option value="h264">H.264</option>
                           <option value="hevc">H.265 (HEVC)</option>
                           <option value="vp9">VP9</option>
@@ -1700,7 +1795,7 @@ export function VideoEditorPage() {
 // ============================================
 
 // Video Clip en timeline
-function VideoClipItem({ 
+const VideoClipItem = React.memo(function VideoClipItem({ 
   clip, selected, timelineScale, timeToPixel, transition, 
   onSelect, onSplit, onTrim, onMove,
   onSlip, snapTargets, activeTool 
@@ -1848,10 +1943,10 @@ function VideoClipItem({
       )}
     </div>
   );
-}
+}, (prev, next) => prev.clip === next.clip && prev.selected === next.selected && prev.timelineScale === next.timelineScale && prev.transition === next.transition);
 
 // Audio Clip en timeline
-function AudioClipItem({ 
+const AudioClipItem = React.memo(function AudioClipItem({ 
   clip, selected, timelineScale, timeToPixel, 
   onSelect, onTrim, onMove, snapTargets, peaks 
 }: {
@@ -1959,6 +2054,6 @@ function AudioClipItem({
       <div className="absolute top-0 left-2 right-2 h-4 cursor-move hover:bg-green-400/30" onMouseDown={(e) => handleMouseDown(e, 'move')} />
     </div>
   );
-}
+}, (prev, next) => prev.clip === next.clip && prev.selected === next.selected && prev.timelineScale === next.timelineScale && prev.peaks === next.peaks);
 
 export default VideoEditorPage;

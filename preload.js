@@ -37,6 +37,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('window:state', handler);
     return () => ipcRenderer.off('window:state', handler);
   },
+  requestClose: () => ipcRenderer.send('window:request-close'),
+  closeForce: () => ipcRenderer.send('window:close-force'),
+  onRequestClose: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('app:request-close', handler);
+    return () => ipcRenderer.off('app:request-close', handler);
+  },
 
   // Eventos del updater
   onUpdaterStatus: (callback) => {

@@ -3,10 +3,11 @@ import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { useAppStore, useElectron } from '../store';
 import { useToast } from '../components/ui/ToastContainer';
+import { SHORTCUT_DEFS, FIXED_SHORTCUTS, getBoundCode, codeLabel, isReservedCode, eventCode } from '../lib/shortcuts';
 import { 
   Sun, Moon, Monitor, Globe, Bell, CheckCircle, Loader2, 
   Github, Info, AlertCircle, ChevronRight, Palette,
-  Folder, RefreshCw, Download, Trash2,
+  Folder, RefreshCw, Download, Trash2, Keyboard, RotateCcw, Database,
 } from 'lucide-react';
 
 const THEMES = [
@@ -56,8 +57,35 @@ export function SettingsPage() {
   useEffect(() => {
     electronAPI?.getVersion().then((v) => { if (v) setAppVersion(v); }).catch(() => {});
   }, [electronAPI]);
+
+  // Captura de tecla al reprogramar un atajo
+  const [capturingId, setCapturingId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!capturingId) return;
+    const h = (e: KeyboardEvent) => {
+      const code = eventCode(e);
+      e.preventDefault();
+      e.stopPropagation();
+      if (code === 'Escape') { setCapturingId(null); return; }
+      if (isReservedCode(code)) return;
+      const def = SHORTCUT_DEFS.find((d) => d.id === capturingId);
+      if (!def) return;
+      const conflict = SHORTCUT_DEFS.find(
+        (d) => d.scope === def.scope && d.id !== def.id && getBoundCode(settings.shortcuts, d.id) === code
+      );
+      if (conflict) {
+        showToast({ type: 'error', title: 'Tecla en uso', message: `"${codeLabel(code)}" ya está asignada a "${conflict.label}" en ${def.scope === 'photo' ? 'Fotos' : 'Vídeo'}. Elige otra.` });
+        setCapturingId(null);
+        return;
+      }
+      updateSettings({ shortcuts: { ...(settings.shortcuts || {}), [capturingId]: code } });
+      setCapturingId(null);
+    };
+    window.addEventListener('keydown', h, true);
+    return () => window.removeEventListener('keydown', h, true);
+  }, [capturingId, settings.shortcuts]);
   
-  const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'language' | 'updates' | 'about'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'language' | 'updates' | 'shortcuts' | 'about'>('general');
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -136,6 +164,14 @@ export function SettingsPage() {
     }
   };
 
+  const handleClearAllData = () => {
+    photoProjects.forEach((p) => deletePhotoProject(p.id));
+    videoProjects.forEach((p) => deleteVideoProject(p.id));
+    resetSettings();
+    setShowClearDataConfirm(false);
+    showToast({ type: 'success', title: 'Datos eliminados', message: 'Proyectos y ajustes borrados.' });
+  };
+
   // Seleccionar carpeta de guardado
   const handleSelectFolder = async () => {
     if (!electronAPI) return;
@@ -156,23 +192,6 @@ export function SettingsPage() {
     }
   };
 
-  // Limpiar datos
-  const handleClearData = async () => {
-    const confirmed = window.confirm(
-      '¿Estás seguro de que quieres eliminar TODOS los proyectos y configuraciones? Esta acción no se puede deshacer.'
-    );
-    if (!confirmed) return;
-    
-    // Limpiar localStorage
-    localStorage.removeItem('editverse-storage');
-    
-    // Resetear store
-    resetSettings();
-    
-    showToast({ type: 'success', title: 'Datos eliminados correctamente' });
-    setShowClearDataConfirm(false);
-  };
-
   // Formatear bytes
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 B';
@@ -190,7 +209,7 @@ export function SettingsPage() {
       if (stored) size += new Blob([stored]).size;
     } catch {}
     return size;
-  }, [photoProjects, videoProjects]);
+  }, [photoProjects, videoProjects, settings]);
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
@@ -218,6 +237,7 @@ export function SettingsPage() {
               { id: 'appearance', label: t('settings.tabs.appearance'), icon: Palette },
               { id: 'language', label: t('settings.tabs.language'), icon: Globe },
               { id: 'updates', label: t('settings.tabs.updates'), icon: RefreshCw },
+              { id: 'shortcuts', label: 'Atajos', icon: Keyboard },
               { id: 'about', label: t('settings.tabs.about'), icon: Info },
             ].map(tab => (
               <li key={tab.id} role="presentation">
@@ -567,6 +587,84 @@ export function SettingsPage() {
             </SettingsSection>
           )}
 
+          {/* Atajos de teclado */}
+          {activeTab === 'shortcuts' && (
+            <SettingsSection title="Atajos de teclado">
+              <div className="space-y-6">
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <h4 className="mb-2 font-medium text-gray-900 dark:text-gray-100">Atajos de teclado</h4>
+                  <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">
+                    Pulsa «Cambiar» y luego la tecla nueva. Los de Fotos solo funcionan en el editor de fotos y los de
+                    Vídeo en el de vídeo. Si una tecla ya está en uso en ese apartado, se avisa y no se aplica.
+                  </p>
+                  <button
+                    disabled={Object.keys(settings.shortcuts || {}).length === 0}
+                    onClick={() => updateSettings({ shortcuts: {} })}
+                    className="btn-secondary mb-5 text-sm disabled:opacity-40"
+                  >
+                    Restaurar todos los controles por defecto
+                  </button>
+                  {(['photo', 'video'] as const).map((scope) => (
+                    <div key={scope} className="mb-5">
+                      <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
+                        {scope === 'photo' ? 'Editor de fotos' : 'Editor de vídeo'}
+                      </h5>
+                      <div className="space-y-1.5">
+                        {SHORTCUT_DEFS.filter((d) => d.scope === scope).map((def) => {
+                          const bound = getBoundCode(settings.shortcuts, def.id);
+                          const custom = bound !== def.def;
+                          const capturing = capturingId === def.id;
+                          return (
+                            <div key={def.id} className="flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-gray-50 dark:hover:bg-dark-hover">
+                              <span className="flex-1 text-sm text-gray-700 dark:text-gray-200">{def.label}</span>
+                              <kbd
+                                className={`rounded-md border px-2 py-0.5 font-mono text-xs ${
+                                  capturing
+                                    ? 'border-primary-500 bg-primary-100 text-primary-700 dark:bg-primary-900/40 dark:text-primary-200'
+                                    : 'border-gray-300 bg-gray-100 text-gray-700 dark:border-dark-border dark:bg-dark-hover dark:text-gray-200'
+                                }`}
+                              >
+                                {capturing ? 'Pulsa una tecla… (Esc cancela)' : codeLabel(bound)}
+                              </kbd>
+                              <button onClick={() => setCapturingId(capturing ? null : def.id)} className="btn-secondary px-2 py-1 text-xs">
+                                {capturing ? 'Cancelar' : 'Cambiar'}
+                              </button>
+                              {custom && (
+                                <button
+                                  title="Restablecer esta tecla"
+                                  aria-label={`Restablecer ${def.label}`}
+                                  onClick={() => {
+                                    const next = { ...(settings.shortcuts || {}) };
+                                    delete next[def.id];
+                                    updateSettings({ shortcuts: next });
+                                  }}
+                                  className="rounded p-1 text-gray-400 hover:text-primary-600"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                  <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">Combinaciones fijas</h5>
+                  <div className="space-y-1.5">
+                    {FIXED_SHORTCUTS.map((f) => (
+                      <div key={f.label} className="flex items-center gap-3 px-3 py-1.5">
+                        <span className="flex-1 text-sm text-gray-500 dark:text-gray-400">
+                          {f.label} <span className="text-xs">({f.scope === 'photo' ? 'Fotos' : f.scope === 'video' ? 'Vídeo' : 'Ambos'})</span>
+                        </span>
+                        <span className="font-mono text-xs text-gray-500 dark:text-gray-400">{f.keys}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
           {/* Acerca de */}
           {activeTab === 'about' && (
             <SettingsSection title={t('settings.tabs.about')}>
@@ -668,6 +766,28 @@ export function SettingsPage() {
           )}
         </motion.div>
       </div>
+
+      {showClearDataConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="panel w-full max-w-md p-6">
+            <h3 className="mb-2 flex items-center gap-2 text-lg font-semibold text-gray-900 dark:text-gray-100">
+              <Trash2 className="h-5 w-5 text-red-500" />
+              Eliminar todos los datos
+            </h3>
+            <p className="mb-6 text-sm text-gray-600 dark:text-gray-400">
+              Se borrarán todos tus proyectos de foto y vídeo y se restablecerán los ajustes. Esta acción no se puede deshacer.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setShowClearDataConfirm(false)} className="btn-secondary text-sm">
+                Cancelar
+              </button>
+              <button onClick={handleClearAllData} className="btn-danger text-sm">
+                Sí, eliminar todo
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -688,5 +808,3 @@ function SettingsSection({ title, children }: { title: string; children: React.R
   );
 }
 
-// Importar icono faltante
-import { Database } from 'lucide-react';

@@ -136,6 +136,7 @@ export interface Settings {
   showTips: boolean;
   autoCheckUpdates: boolean;
   accentColor: string;
+  shortcuts?: Record<string, string>;
 }
 
 export interface UpdateInfo {
@@ -163,6 +164,33 @@ const defaultSettings: Settings = {
   autoCheckUpdates: true,
   accentColor: '#0ea5e9',
 };
+
+// Persistencia con debounce: sin esto, cada edición serializa TODOS los
+// proyectos e historiales (data URLs de MB) a localStorage en cada cambio
+// y la UI se tironea (p. ej. al trabajar con texto/dibujo en fotos grandes).
+const deferredStorage = (() => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: [string, string] | null = null;
+  return {
+    getItem: (name: string) => localStorage.getItem(name),
+    setItem: (name: string, value: string) => {
+      pending = [name, value];
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (pending) {
+          try {
+            localStorage.setItem(pending[0], pending[1]);
+          } catch {
+            /* cuota llena: se conserva el estado en memoria */
+          }
+          pending = null;
+        }
+      }, 250);
+    },
+    removeItem: (name: string) => localStorage.removeItem(name),
+  };
+})();
 
 // Store principal
 interface AppState {
@@ -258,7 +286,7 @@ export const useAppStore = create<AppState>()(
           newHistory.push(historyState);
           return {
             ...p,
-            history: newHistory.slice(-50), // Máximo 50 estados
+            history: newHistory.slice(-20), // Máximo 20 estados
             historyIndex: newHistory.length - 1,
             imageData: historyState.imageData,
             width: historyState.width,
@@ -269,7 +297,7 @@ export const useAppStore = create<AppState>()(
         currentPhotoProject: state.currentPhotoProject?.id === projectId
           ? {
               ...state.currentPhotoProject,
-              history: [...state.currentPhotoProject.history.slice(0, state.currentPhotoProject.historyIndex + 1), historyState].slice(-50),
+              history: [...state.currentPhotoProject.history.slice(0, state.currentPhotoProject.historyIndex + 1), historyState].slice(-20),
               historyIndex: state.currentPhotoProject.historyIndex + 1,
               imageData: historyState.imageData,
               width: historyState.width,
@@ -360,9 +388,17 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'editverse-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(() => deferredStorage),
       partialize: (state) => ({
-        photoProjects: state.photoProjects.slice(0, 20), // Máximo 20 proyectos guardados
+        // Persistencia ligera: cada snapshot PNG pesa MBs y la cuota de
+        // localStorage es ~5MB total (si se llena, no se guarda NADA más,
+        // ni los proyectos de vídeo). Se persiste solo el estado actual;
+        // el historial completo vive en memoria durante la sesión.
+        photoProjects: state.photoProjects.slice(0, 10).map((p) => ({
+          ...p,
+          history: [{ imageData: p.imageData, width: p.width, height: p.height }],
+          historyIndex: 0,
+        })),
         // Vídeos: si el clip tiene ruta real, no persistir el base64 (no cabe
         // en localStorage); al reabrir el proyecto se recarga desde disco.
         videoProjects: state.videoProjects.slice(0, 20).map((p) => ({
@@ -406,6 +442,9 @@ declare global {
       close: () => void;
       isMaximized: () => Promise<boolean>;
       onWindowState?: (callback: () => void) => () => void;
+      requestClose?: () => void;
+      closeForce?: () => void;
+      onRequestClose?: (callback: () => void) => () => void;
       onUpdaterStatus: (callback: (data: any) => void) => () => void;
       onUpdaterProgress: (callback: (data: any) => void) => () => void;
       onMenuAction: (callback: (action: string) => void) => () => void;

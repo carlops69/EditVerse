@@ -58,7 +58,7 @@ export function TitleBar() {
           {isMaximized ? <Copy className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
         </button>
         <button
-          onClick={() => electronAPI?.close()}
+          onClick={() => (electronAPI?.requestClose ? electronAPI.requestClose() : electronAPI?.close())}
           aria-label="Cerrar"
           title="Cerrar"
           className="flex w-11 items-center justify-center text-gray-300 transition-colors hover:bg-red-600 hover:text-white"

@@ -108,11 +108,12 @@ function createWindow() {
     }
   });
 
-  // Manejar cierre de ventana
+  // Cierre con confirmación: si el renderer tiene cambios sin guardar,
+  // pregunta (Guardar / No guardar / Cancelar) en vez de cerrar u ocultar.
   mainWindow.on('close', (e) => {
     if (!isQuitting && mainWindow) {
       e.preventDefault();
-      mainWindow.hide();
+      mainWindow.webContents.send('app:request-close');
     }
   });
 
@@ -172,7 +173,27 @@ ipcMain.handle('dialog:message-box', async (event, options) => {
   return result;
 });
 
+const isTrustedSender = (event) => {
+  try {
+    const url = event.senderFrame?.url || event.sender.getURL();
+    return url.startsWith('http://localhost:5173') || (url.startsWith('file://') && url.includes('dist-renderer'));
+  } catch {
+    return false;
+  }
+};
+
+const isSystemPath = (p) => {
+  const r = path.resolve(String(p)).toLowerCase();
+  const roots = [
+    path.resolve(process.env.SystemRoot || 'C:\\Windows').toLowerCase(),
+    'c:\\program files',
+    'c:\\program files (x86)',
+  ];
+  return roots.some((root) => r === root || r.startsWith(root + path.sep));
+};
+
 ipcMain.handle('fs:read-file', async (event, filePath) => {
+  if (!isTrustedSender(event)) return { success: false, error: 'Origen no confiable' };
   try {
     const data = await fs.promises.readFile(filePath);
     return { success: true, data: data.toString('base64') };
@@ -182,6 +203,8 @@ ipcMain.handle('fs:read-file', async (event, filePath) => {
 });
 
 ipcMain.handle('fs:write-file', async (event, filePath, data, encoding = 'base64') => {
+  if (!isTrustedSender(event)) return { success: false, error: 'Origen no confiable' };
+  if (isSystemPath(filePath)) return { success: false, error: 'Ruta del sistema no permitida' };
   try {
     const buffer = Buffer.from(data, encoding);
     await fs.promises.writeFile(filePath, buffer);
@@ -192,6 +215,7 @@ ipcMain.handle('fs:write-file', async (event, filePath, data, encoding = 'base64
 });
 
 ipcMain.handle('fs:exists', async (event, filePath) => {
+  if (!isTrustedSender(event)) return false;
   try {
     await fs.promises.access(filePath);
     return true;
@@ -461,8 +485,15 @@ ipcMain.on('window:maximize', () => {
 });
 
 ipcMain.on('window:close', () => {
-  // Cerrar debe salir de verdad (sin menú "Salir" ya no hay otra salida):
-  // marcar isQuitting para que el handler 'close' no oculte la ventana.
+  // La X propia pide el cierre al renderer (puede preguntar por guardado)
+  mainWindow?.webContents.send('app:request-close');
+});
+
+ipcMain.on('window:request-close', () => {
+  mainWindow?.webContents.send('app:request-close');
+});
+
+ipcMain.on('window:close-force', () => {
   isQuitting = true;
   mainWindow?.close();
 });
@@ -535,11 +566,9 @@ app.on('before-quit', () => {
 // Seguridad: prevenir navegación no deseada
 app.on('web-contents-created', (event, contents) => {
   contents.on('will-navigate', (event, url) => {
-    const allowedOrigins = [
-      'http://localhost:5173',
-      'file://',
-    ];
-    if (!allowedOrigins.some(origin => url.startsWith(origin))) {
+    const allowed = url.startsWith('http://localhost:5173')
+      || (url.startsWith('file://') && url.includes('dist-renderer'));
+    if (!allowed) {
       event.preventDefault();
     }
   });
