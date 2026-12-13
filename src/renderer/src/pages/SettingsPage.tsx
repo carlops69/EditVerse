@@ -1,0 +1,691 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { motion } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { useAppStore, useElectron } from '../store';
+import { useToast } from '../components/ui/ToastContainer';
+import { 
+  Sun, Moon, Monitor, Globe, Bell, CheckCircle, Loader2, 
+  Github, Info, AlertCircle, ChevronRight, Palette,
+  Folder, RefreshCw, Download, Trash2,
+} from 'lucide-react';
+
+const THEMES = [
+  { id: 'light', name: 'Claro', icon: Sun, description: 'Interfaz clara' },
+  { id: 'dark', name: 'Oscuro', icon: Moon, description: 'Interfaz oscura' },
+  { id: 'system', name: 'Sistema', icon: Monitor, description: 'Seguir preferencia del sistema' },
+];
+
+const LANGUAGES = [
+  { code: 'es', name: 'Español', nativeName: 'Español', flag: '🇪🇸' },
+  { code: 'en', name: 'English', nativeName: 'English', flag: '🇺🇸' },
+];
+
+const ACCENT_COLORS = [
+  '#0ea5e9', // Sky
+  '#3b82f6', // Blue
+  '#8b5cf6', // Violet
+  '#a855f7', // Purple
+  '#d946ef', // Fuchsia
+  '#ec4899', // Pink
+  '#ef4444', // Red
+  '#f97316', // Orange
+  '#eab308', // Yellow
+  '#22c55e', // Green
+  '#14b8a6', // Teal
+  '#06b6d4', // Cyan
+];
+
+export function SettingsPage() {
+  const { t, i18n } = useTranslation();
+  const { 
+    settings, 
+    updateSettings, 
+    resetSettings,
+    updateInfo,
+    setUpdateInfo,
+    currentPhotoProject,
+    currentVideoProject,
+    photoProjects,
+    videoProjects,
+    deletePhotoProject,
+    deleteVideoProject,
+  } = useAppStore();
+  const { showToast, hideToast } = useToast();
+  const electronAPI = useElectron();
+  const [appVersion, setAppVersion] = useState('1.0.0');
+  useEffect(() => {
+    electronAPI?.getVersion().then((v) => { if (v) setAppVersion(v); }).catch(() => {});
+  }, [electronAPI]);
+  
+  const [activeTab, setActiveTab] = useState<'general' | 'appearance' | 'language' | 'updates' | 'about'>('general');
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [saveFolder, setSaveFolder] = useState(settings.defaultSaveFolder);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [showClearDataConfirm, setShowClearDataConfirm] = useState(false);
+
+  // Verificar actualizaciones manualmente
+  const handleCheckUpdates = async () => {
+    if (!electronAPI) return;
+    
+    setCheckingUpdates(true);
+    setUpdateInfo({ status: 'checking' });
+    
+    try {
+      const result = await electronAPI.checkForUpdates(true);
+      if (result?.error) {
+        setUpdateInfo({ status: 'error', error: result.error });
+        showToast({ type: 'error', title: t('settings.updates.error'), message: result.error });
+      } else if (result) {
+        setUpdateInfo({ 
+          available: true, 
+          version: result.version,
+          releaseNotes: result.releaseNotes,
+          status: 'available',
+        });
+        showToast({ type: 'success', title: t('settings.updates.updateAvailable') });
+      } else {
+        setUpdateInfo({ status: 'none' });
+        showToast({ type: 'info', title: t('settings.updates.upToDate') });
+      }
+    } catch (error) {
+      setUpdateInfo({ status: 'error', error: String(error) });
+      showToast({ type: 'error', title: t('settings.updates.checking'), message: String(error) });
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  // Descargar actualización
+  const handleDownloadUpdate = async () => {
+    if (!electronAPI) return;
+    
+    setDownloadingUpdate(true);
+    setDownloadProgress(0);
+    setUpdateInfo({ status: 'downloading' });
+    
+    try {
+      // electron-updater maneja la descarga automáticamente
+      // Aquí solo monitoreamos el progreso via eventos
+      await electronAPI.downloadUpdate();
+    } catch (error) {
+      setUpdateInfo({ status: 'error', error: String(error) });
+      showToast({ type: 'error', title: t('settings.updates.downloadUpdate'), message: String(error) });
+      setDownloadingUpdate(false);
+    }
+  };
+
+  // Instalar actualización
+  const handleInstallUpdate = async () => {
+    if (!electronAPI) return;
+    
+    const confirmed = window.confirm(
+      `${t('settings.updates.installing')} ¿Deseas continuar? La app se reiniciará.`
+    );
+    if (!confirmed) return;
+    
+    setInstallingUpdate(true);
+    try {
+      await electronAPI.installUpdate();
+    } catch (error) {
+      showToast({ type: 'error', title: 'Error instalando', message: String(error) });
+      setInstallingUpdate(false);
+    }
+  };
+
+  // Seleccionar carpeta de guardado
+  const handleSelectFolder = async () => {
+    if (!electronAPI) return;
+    
+    try {
+      const result = await electronAPI.openFile({
+        title: 'Seleccionar carpeta de guardado',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      
+      if (!result.canceled && result.filePaths.length > 0) {
+        const folder = result.filePaths[0];
+        setSaveFolder(folder);
+        updateSettings({ defaultSaveFolder: folder });
+      }
+    } catch (error) {
+      showToast({ type: 'error', title: 'Error', message: String(error) });
+    }
+  };
+
+  // Limpiar datos
+  const handleClearData = async () => {
+    const confirmed = window.confirm(
+      '¿Estás seguro de que quieres eliminar TODOS los proyectos y configuraciones? Esta acción no se puede deshacer.'
+    );
+    if (!confirmed) return;
+    
+    // Limpiar localStorage
+    localStorage.removeItem('editverse-storage');
+    
+    // Resetear store
+    resetSettings();
+    
+    showToast({ type: 'success', title: 'Datos eliminados correctamente' });
+    setShowClearDataConfirm(false);
+  };
+
+  // Formatear bytes
+  const formatBytes = (bytes: number) => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  };
+
+  // Calcular tamaño de almacenamiento
+  const storageSize = useMemo(() => {
+    let size = 0;
+    try {
+      const stored = localStorage.getItem('editverse-storage');
+      if (stored) size += new Blob([stored]).size;
+    } catch {}
+    return size;
+  }, [photoProjects, videoProjects]);
+
+  return (
+    <div className="flex-1 flex flex-col overflow-hidden">
+      {/* Header */}
+      <div className="px-6 py-4 border-b border-gray-200 dark:border-dark-border bg-white/50 dark:bg-dark-card/50 backdrop-blur">
+        <motion.h1
+          initial={{ opacity: 0, x: -20 }}
+          animate={{ opacity: 1, x: 0 }}
+          className="text-2xl font-bold text-gray-900 dark:text-gray-100"
+        >
+          {t('settings.title')}
+        </motion.h1>
+      </div>
+
+      <div className="flex-1 flex overflow-hidden">
+        {/* Sidebar de navegación */}
+        <motion.nav
+          initial={{ opacity: 0, x: -20 }}
+          animate={{ opacity: 1, x: 0 }}
+          className="w-64 flex-shrink-0 bg-white dark:bg-dark-card border-r border-gray-200 dark:border-dark-border p-4 overflow-y-auto"
+        >
+          <ul className="space-y-1" role="tablist">
+            {[
+              { id: 'general', label: t('settings.tabs.general'), icon: Sun },
+              { id: 'appearance', label: t('settings.tabs.appearance'), icon: Palette },
+              { id: 'language', label: t('settings.tabs.language'), icon: Globe },
+              { id: 'updates', label: t('settings.tabs.updates'), icon: RefreshCw },
+              { id: 'about', label: t('settings.tabs.about'), icon: Info },
+            ].map(tab => (
+              <li key={tab.id} role="presentation">
+                <button
+                  onClick={() => setActiveTab(tab.id as any)}
+                  role="tab"
+                  aria-selected={activeTab === tab.id}
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-all duration-200 ${
+                    activeTab === tab.id
+                      ? 'bg-primary-100 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300 font-medium'
+                      : 'text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-dark-hover'
+                  }`}
+                >
+                  <tab.icon className="w-5 h-5 flex-shrink-0" />
+                  <span>{tab.label}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          
+          {/* Versión actual en el sidebar */}
+          <div className="mt-8 pt-4 border-t border-gray-200 dark:border-dark-border">
+            <p className="text-xs text-gray-500 dark:text-gray-400 mb-1">
+              {t('settings.updates.currentVersion')}
+            </p>
+            <p className="font-mono text-sm text-gray-900 dark:text-gray-100">
+              v{appVersion}
+            </p>
+          </div>
+        </motion.nav>
+
+        {/* Contenido de las pestañas */}
+        <motion.div
+          initial={{ opacity: 0, x: 20 }}
+          animate={{ opacity: 1, x: 0 }}
+          className="flex-1 overflow-y-auto p-6"
+        >
+          {/* General */}
+          {activeTab === 'general' && (
+            <SettingsSection title={t('settings.tabs.general')}>
+              <div className="space-y-6">
+                <div>
+                  <label className="label flex items-center gap-2">
+                    <Folder className="w-4 h-4" />
+                    {t('settings.general.defaultSaveFolder')}
+                  </label>
+                  <div className="flex gap-2 mt-2">
+                    <div className="flex-1 input bg-gray-50 dark:bg-dark-border text-gray-500 dark:text-gray-400 cursor-default" style={{ padding: '0.5rem 0.75rem' }}>
+                      {saveFolder || 'No seleccionada (usar carpeta Descargas)'}
+                    </div>
+                    <button
+                      onClick={handleSelectFolder}
+                      className="btn-secondary whitespace-nowrap"
+                    >
+                      <Folder className="w-4 h-4 mr-1" />
+                      {t('settings.general.chooseFolder')}
+                    </button>
+                  </div>
+                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                    Donde se guardarán los archivos exportados por defecto
+                  </p>
+                </div>
+
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-4">
+                    {t('settings.general.autoSave')}
+                  </h4>
+                  <div className="space-y-4">
+                    <label className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={settings.autoSave}
+                          onChange={(e) => updateSettings({ autoSave: e.target.checked })}
+                          className="w-4 h-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                        />
+                        <span className="text-gray-700 dark:text-gray-300">Guardar automáticamente los cambios</span>
+                      </div>
+                    </label>
+                    <label className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={settings.showTips}
+                          onChange={(e) => updateSettings({ showTips: e.target.checked })}
+                          className="w-4 h-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                        />
+                        <span className="text-gray-700 dark:text-gray-300">Mostrar consejos y sugerencias</span>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-4">
+                    Almacenamiento
+                  </h4>
+                  <div className="panel p-4">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-lg bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center">
+                          <Database className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                        </div>
+                        <div>
+                          <p className="font-medium text-gray-900 dark:text-gray-100">Datos locales</p>
+                          <p className="text-sm text-gray-500 dark:text-gray-400">
+                            {photoProjects.length} fotos, {videoProjects.length} videos
+                          </p>
+                        </div>
+                      </div>
+                      <span className="font-mono text-lg text-gray-900 dark:text-gray-100">
+                        {formatBytes(storageSize)}
+                      </span>
+                    </div>
+                    <div className="mt-4 flex gap-2">
+                      <button
+                        onClick={() => setShowClearDataConfirm(true)}
+                        className="btn-danger text-sm"
+                      >
+                        <Trash2 className="w-4 h-4 mr-1" />
+                        Eliminar todos los datos
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
+          {/* Apariencia */}
+          {activeTab === 'appearance' && (
+            <SettingsSection title={t('settings.tabs.appearance')}>
+              <div className="space-y-6">
+                <div>
+                  <label className="label flex items-center gap-2">
+                    <Palette className="w-4 h-4" />
+                    {t('settings.appearance.theme')}
+                  </label>
+                  <div className="grid grid-cols-3 gap-3 mt-2">
+                    {THEMES.map(theme => (
+                      <button
+                        key={theme.id}
+                        onClick={() => updateSettings({ theme: theme.id as any })}
+                        className={`p-4 rounded-xl border-2 transition-all relative ${
+                          settings.theme === theme.id
+                            ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/20'
+                            : 'border-gray-200 dark:border-dark-border hover:border-gray-300 dark:hover:border-gray-600'
+                        }`}
+                      >
+                        <theme.icon className={`w-8 h-8 mx-auto mb-2 ${settings.theme === theme.id ? 'text-primary-600 dark:text-primary-400' : 'text-gray-500'}`} />
+                        <p className="font-medium text-gray-900 dark:text-gray-100">{theme.name}</p>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">{theme.description}</p>
+                        {settings.theme === theme.id && (
+                          <CheckCircle className="absolute top-2 right-2 w-5 h-5 text-primary-500" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <label className="label flex items-center gap-2">
+                    <Palette className="w-4 h-4" />
+                    {t('settings.appearance.accentColor')}
+                  </label>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {ACCENT_COLORS.map(color => (
+                      <button
+                        key={color}
+                        onClick={() => updateSettings({ accentColor: color })}
+                        className={`color-swatch ${settings.accentColor === color ? 'active' : ''}`}
+                        style={{ backgroundColor: color }}
+                        aria-label={`Color ${color}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
+          {/* Idioma */}
+          {activeTab === 'language' && (
+            <SettingsSection title={t('settings.tabs.language')}>
+              <div className="space-y-6">
+                <div>
+                  <label className="label flex items-center gap-2">
+                    <Globe className="w-4 h-4" />
+                    {t('settings.language.select')}
+                  </label>
+                  <div className="space-y-2 mt-2">
+                    {LANGUAGES.map(lang => (
+                      <button
+                        key={lang.code}
+                        onClick={() => updateSettings({ language: lang.code as any })}
+                        className={`w-full flex items-center gap-4 p-3 rounded-lg border-2 transition-all ${
+                          settings.language === lang.code
+                            ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/20'
+                            : 'border-gray-200 dark:border-dark-border hover:border-gray-300 dark:hover:border-gray-600'
+                        }`}
+                      >
+                        <span className="text-2xl">{lang.flag}</span>
+                        <div className="flex-1">
+                          <p className="font-medium text-gray-900 dark:text-gray-100">{lang.nativeName}</p>
+                          <p className="text-sm text-gray-500 dark:text-gray-400">{lang.name}</p>
+                        </div>
+                        {settings.language === lang.code && (
+                          <CheckCircle className="w-5 h-5 text-primary-500" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <p className="text-sm text-gray-500 dark:text-gray-400">
+                    ¿Quieres ayudar a traducir EditVerse a más idiomas? 
+                    <a href="https://github.com/carlops69/EditVerse" target="_blank" rel="noopener noreferrer" className="text-primary-600 hover:underline ml-1">
+                      Contribuye en GitHub
+                    </a>
+                  </p>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
+          {/* Actualizaciones */}
+          {activeTab === 'updates' && (
+            <SettingsSection title={t('settings.tabs.updates')}>
+              <div className="space-y-6">
+                <div className="panel p-6">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-12 h-12 rounded-xl bg-primary-100 dark:bg-primary-900/30 flex items-center justify-center">
+                        {updateInfo.status === 'available' ? (
+                          <Download className="w-6 h-6 text-primary-600 dark:text-primary-400 animate-bounce" />
+                        ) : updateInfo.status === 'downloading' ? (
+                          <Loader2 className="w-6 h-6 text-primary-600 dark:text-primary-400 animate-spin" />
+                        ) : updateInfo.status === 'downloaded' ? (
+                          <CheckCircle className="w-6 h-6 text-green-600 dark:text-green-400" />
+                        ) : (
+                          <RefreshCw className="w-6 h-6 text-gray-500" />
+                        )}
+                      </div>
+                      <div>
+                        <p className="font-medium text-gray-900 dark:text-gray-100">
+                          {updateInfo.status === 'available' && t('settings.updates.updateAvailable')}
+                          {updateInfo.status === 'downloading' && t('settings.updates.downloading')}
+                          {updateInfo.status === 'downloaded' && t('settings.updates.installing')}
+                          {updateInfo.status === 'none' && t('settings.updates.upToDate')}
+                          {updateInfo.status === 'error' && t('settings.updates.error')}
+                          {updateInfo.status === 'checking' && t('settings.updates.checking')}
+                          {updateInfo.status === 'idle' && 'Listo para comprobar'}
+                        </p>
+                        <p className="text-sm text-gray-500 dark:text-gray-400">
+                          {updateInfo.version ? `Versión ${updateInfo.version} disponible` : t('settings.updates.currentVersion') + ' v' + appVersion}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {updateInfo.status === 'available' && !updateInfo.downloaded && !downloadingUpdate && (
+                        <button
+                          onClick={handleDownloadUpdate}
+                          disabled={checkingUpdates}
+                          className="btn-primary"
+                        >
+                          <Download className="w-4 h-4 mr-1" />
+                          {t('settings.updates.downloadUpdate')}
+                        </button>
+                      )}
+                      {updateInfo.status === 'downloading' && (
+                        <div className="flex items-center gap-3">
+                          <div className="w-32 h-2 bg-gray-200 dark:bg-dark-border rounded-full overflow-hidden">
+                            <motion.div
+                              animate={{ width: `${downloadProgress}%` }}
+                              className="h-full bg-primary-600 rounded-full"
+                            />
+                          </div>
+                          <span className="text-sm text-gray-500 dark:text-gray-400 w-16">
+                            {downloadProgress}%
+                          </span>
+                        </div>
+                      )}
+                      {updateInfo.status === 'downloaded' && !installingUpdate && (
+                        <button
+                          onClick={handleInstallUpdate}
+                          className="btn-primary bg-green-600 hover:bg-green-700"
+                        >
+                          <CheckCircle className="w-4 h-4 mr-1" />
+                          Instalar ahora
+                        </button>
+                      )}
+                      {updateInfo.status === 'checking' && (
+                        <Loader2 className="w-5 h-5 animate-spin text-gray-500" />
+                      )}
+                      {updateInfo.status !== 'checking' && updateInfo.status !== 'downloading' && (
+                        <button
+                          onClick={handleCheckUpdates}
+                          disabled={checkingUpdates}
+                          className="btn-secondary"
+                        >
+                          <RefreshCw className={`w-4 h-4 mr-1 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                          {t('settings.updates.checkUpdates')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  
+                  {updateInfo.releaseNotes && (
+                    <div className="mt-4 pt-4 border-t border-gray-200 dark:border-dark-border">
+                      <p className="font-medium text-gray-900 dark:text-gray-100 mb-2">
+                        {t('settings.updates.releaseNotes')}
+                      </p>
+                      <div className="prose prose-sm dark:prose-invert max-w-none text-gray-700 dark:text-gray-300 whitespace-pre-wrap">
+                        {updateInfo.releaseNotes}
+                      </div>
+                    </div>
+                  )}
+
+                  {updateInfo.error && (
+                    <div className="mt-4 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg">
+                      <p className="text-sm text-red-700 dark:text-red-400 flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4" />
+                        Error: {updateInfo.error}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
+                  <label className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        checked={settings.autoCheckUpdates}
+                        onChange={(e) => updateSettings({ autoCheckUpdates: e.target.checked })}
+                        className="w-4 h-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                      />
+                      <span className="text-gray-700 dark:text-gray-300">{t('settings.updates.autoCheck')}</span>
+                    </div>
+                  </label>
+                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 ml-7">
+                    Comprobar automáticamente al iniciar la aplicación
+                  </p>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+
+          {/* Acerca de */}
+          {activeTab === 'about' && (
+            <SettingsSection title={t('settings.tabs.about')}>
+              <div className="space-y-6 max-w-2xl">
+                <div className="text-center py-8">
+                  <div className="w-24 h-24 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-primary-600 to-blue-600 flex items-center justify-center shadow-xl">
+                    <span className="text-5xl font-bold text-white">EV</span>
+                  </div>
+                  <h2 className="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-1">EditVerse</h2>
+                  <p className="text-sm font-medium text-primary-600 dark:text-primary-400 mb-4">Creado por CATH69</p>
+                  <p className="text-gray-600 dark:text-gray-400 mb-4">
+                    {t('settings.about.description')}
+                  </p>
+                  <div className="flex items-center justify-center gap-4">
+                    <span className="badge badge-primary">v{appVersion}</span>
+                    <span className="badge badge-success">{t('settings.about.free')}</span>
+                    <span className="badge badge-warning">{t('settings.about.openSource')}</span>
+                  </div>
+                </div>
+
+                <div className="panel p-6">
+                  <h3 className="font-semibold text-gray-900 dark:text-gray-100 mb-4 flex items-center gap-2">
+                    <Github className="w-5 h-5" />
+                    {t('settings.about.links')}
+                  </h3>
+                  <div className="space-y-3">
+                    <a
+                      href="https://github.com/carlops69/EditVerse"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-3 p-3 rounded-lg hover:bg-gray-100 dark:hover:bg-dark-hover transition-colors"
+                    >
+                      <Github className="w-5 h-5 text-gray-500" />
+                      <span className="text-gray-700 dark:text-gray-300">Repositorio en GitHub</span>
+                      <ChevronRight className="w-4 h-4 text-gray-400 ml-auto" />
+                    </a>
+                    <a
+                      href="https://github.com/carlops69/EditVerse/issues"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-3 p-3 rounded-lg hover:bg-gray-100 dark:hover:bg-dark-hover transition-colors"
+                    >
+                      <AlertCircle className="w-5 h-5 text-gray-500" />
+                      <span className="text-gray-700 dark:text-gray-300">Reportar un problema</span>
+                      <ChevronRight className="w-4 h-4 text-gray-400 ml-auto" />
+                    </a>
+                    <a
+                      href="https://github.com/carlops69/EditVerse/releases"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-3 p-3 rounded-lg hover:bg-gray-100 dark:hover:bg-dark-hover transition-colors"
+                    >
+                      <Download className="w-5 h-5 text-gray-500" />
+                      <span className="text-gray-700 dark:text-gray-300">Descargar última versión</span>
+                      <ChevronRight className="w-4 h-4 text-gray-400 ml-auto" />
+                    </a>
+                  </div>
+                </div>
+
+                <div className="panel p-6">
+                  <h3 className="font-semibold text-gray-900 dark:text-gray-100 mb-4 flex items-center gap-2">
+                    <Info className="w-5 h-5" />
+                    {t('settings.about.creditsTitle')}
+                  </h3>
+                  <p className="text-gray-600 dark:text-gray-400 mb-4">
+                    {t('settings.about.credits')}
+                  </p>
+                  <div className="space-y-2 text-sm text-gray-500 dark:text-gray-400">
+                    <p>Electron v29+</p>
+                    <p>React 18 + Vite</p>
+                    <p>Tailwind CSS + Framer Motion</p>
+                    <p>FFmpeg.wasm (@ffmpeg/ffmpeg)</p>
+                    <p>Canvas API (navegador)</p>
+                    <p>Zustand (estado)</p>
+                    <p>i18next (i18n)</p>
+                    <p>Lucide React (iconos)</p>
+                  </div>
+                </div>
+
+                <div className="panel p-6">
+                  <h3 className="font-semibold text-gray-900 dark:text-gray-100 mb-4 flex items-center gap-2">
+                    <Info className="w-5 h-5" />
+                    Licencia
+                  </h3>
+                  <p className="text-gray-600 dark:text-gray-400">
+                    EditVerse está licenciado bajo la licencia MIT. Puedes usar, modificar y distribuir libremente.
+                  </p>
+                  <a
+                    href="https://github.com/carlops69/EditVerse/blob/main/LICENSE"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-primary-600 hover:underline mt-2 inline-block"
+                  >
+                    Ver licencia completa
+                  </a>
+                </div>
+              </div>
+            </SettingsSection>
+          )}
+        </motion.div>
+      </div>
+    </div>
+  );
+}
+
+// Componentes auxiliares
+function SettingsSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-6">
+      <motion.h2
+        initial={{ opacity: 0, y: -10 }}
+        animate={{ opacity: 1, y: 0 }}
+        className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-6 pb-3 border-b border-gray-200 dark:border-dark-border"
+      >
+        {title}
+      </motion.h2>
+      {children}
+    </div>
+  );
+}
+
+// Importar icono faltante
+import { Database } from 'lucide-react';

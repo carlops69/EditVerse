@@ -1,0 +1,64 @@
+{
+  "appId": "com.editverse.app",
+  "productName": "EditVerse",
+  "copyright": "Copyright © 2026 CATH69. Todos los derechos reservados.",
+  "directories": {
+    "output": "dist",
+    "buildResources": "assets"
+  },
+  "files": [
+    "electron-main.js",
+    "preload.js",
+    "dist-renderer/**/*",
+    "node_modules/**/*",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "assets",
+      "to": "assets",
+      "filter": ["**/*"]
+    },
+    {
+      "from": "node_modules/@ffmpeg/core/dist/esm",
+      "to": "ffmpeg-core",
+      "filter": ["ffmpeg-core.js", "ffmpeg-core.wasm"]
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "assets/icon.ico",
+    "publisherName": "EditVerse",
+    "verifyUpdateCodeSignature": false,
+    "signAndEditExecutable": false,
+    "sign": false
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "EditVerse",
+    "uninstallDisplayName": "EditVerse",
+    "license": "assets/license.txt",
+    "installerIcon": "assets/icon.ico",
+    "uninstallerIcon": "assets/icon.ico",
+    "installerHeaderIcon": "assets/icon.ico",
+    "artifactName": "EditVerse-Setup-${version}.${ext}",
+    "include": "assets/installer.nsh"
+  },
+  "publish": {
+    "provider": "github",
+    "owner": "carlops69",
+    "repo": "EditVerse",
+    "releaseType": "release"
+  },
+  "compression": "maximum",
+  "forceCodeSigning": false,
+  "generateUpdatesFilesForAllChannels": false
+}
