@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { Download, X, Info, AlertCircle, CheckCircle, Loader2 } from 'lucide-react';
+import { useElectron } from '../../store';
 
 interface UpdateNotificationProps {
   updateInfo: {
@@ -24,6 +25,10 @@ interface UpdateNotificationProps {
 
 export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateNotificationProps) {
   const { t } = useTranslation();
+  const electronAPI = useElectron();
+  const startDownload = () => {
+    electronAPI?.downloadUpdate?.().catch(() => {});
+  };
   const [showDetails, setShowDetails] = useState(false);
   const [showToast, setShowToast] = useState(false);
 
@@ -119,9 +124,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                     <motion.button
                       whileHover={{ scale: 1.05 }}
                       whileTap={{ scale: 0.95 }}
-                      onClick={() => {
-                        // Iniciar descarga
-                      }}
+                      onClick={startDownload}
                       className="btn-primary text-sm px-3 py-1.5"
                     >
                       <Download className="w-4 h-4 mr-1" />
@@ -224,7 +227,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                   <button
                     onClick={() => {
                       setShowDetails(false);
-                      // Iniciar descarga
+                      startDownload();
                     }}
                     className="btn-primary"
                   >
@@ -284,7 +287,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                 <button
                   onClick={() => {
                     setShowToast(false);
-                    // Iniciar descarga
+                    startDownload();
                   }}
                   className="btn-primary flex-1 text-sm"
                 >

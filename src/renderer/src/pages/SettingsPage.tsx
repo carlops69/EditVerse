@@ -75,14 +75,15 @@ export function SettingsPage() {
     
     try {
       const result = await electronAPI.checkForUpdates(true);
+      const latestVersion = result?.updateInfo?.version || result?.version;
       if (result?.error) {
         setUpdateInfo({ status: 'error', error: result.error });
         showToast({ type: 'error', title: t('settings.updates.error'), message: result.error });
-      } else if (result) {
-        setUpdateInfo({ 
-          available: true, 
-          version: result.version,
-          releaseNotes: result.releaseNotes,
+      } else if (latestVersion && latestVersion !== appVersion) {
+        setUpdateInfo({
+          available: true,
+          version: latestVersion,
+          releaseNotes: result?.updateInfo?.releaseNotes || result?.releaseNotes,
           status: 'available',
         });
         showToast({ type: 'success', title: t('settings.updates.updateAvailable') });

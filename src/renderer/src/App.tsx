@@ -99,22 +99,27 @@ function App() {
 
     // Verificar actualizaciones al iniciar si está habilitado
     if (settings.autoCheckUpdates) {
-      electronAPI.checkForUpdates(false).then((result) => {
-        if (result?.error) {
-          setUpdateInfo({ status: 'error', error: result.error });
-        } else if (result?.version) {
-          setUpdateInfo({
-            available: true,
-            version: result.version,
-            releaseNotes: result.releaseNotes,
-            status: 'available',
-          });
-        } else {
+      (async () => {
+        try {
+          const currentVersion = await electronAPI.getVersion();
+          const result = await electronAPI.checkForUpdates(false);
+          const latestVersion = result?.updateInfo?.version;
+          if (result?.error) {
+            setUpdateInfo({ status: 'error', error: result.error });
+          } else if (latestVersion && latestVersion !== currentVersion) {
+            setUpdateInfo({
+              available: true,
+              version: latestVersion,
+              releaseNotes: result?.updateInfo?.releaseNotes,
+              status: 'available',
+            });
+          } else {
+            setUpdateInfo({ status: 'none' });
+          }
+        } catch {
           setUpdateInfo({ status: 'none' });
         }
-      }).catch(() => {
-        setUpdateInfo({ status: 'none' });
-      });
+      })();
     }
 
     return () => {

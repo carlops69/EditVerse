@@ -171,14 +171,33 @@ EditVerse usa **electron-updater** con **GitHub Releases** para distribución:
 5. **Manual**: Botón "Buscar actualizaciones" en Configuración
 
 ### Publicar nueva versión
-```bash
-# 1. Actualizar versión en package.json
-npm version patch|minor|major
 
-# 2. Compilar y publicar
-npm run build:win
-# electron-builder sube automáticamente a GitHub Releases
+La configuración de empaquetado vive en `electron-builder.json` (única fuente;
+no hay bloque `build` en `package.json`). El token de GitHub **nunca va en el
+código**: se toma en tiempo de ejecución (`gh auth token`).
+
+```bash
+# 1. Subir la versión en package.json y package-lock.json (solo los campos
+#    "version" del paquete raíz: el de arriba y packages[""]) y commitear.
+
+# 2a. Publicación local (la que se usó para v1.0.0 y v1.0.1)
+$env:GH_TOKEN = (gh auth token)   # PowerShell; no imprimir ni guardar el token
+npm run build                     # vite build (renderer)
+npx electron-builder --win --publish always
+# Sube EditVerse-Setup-<versión>.exe + latest.yml + .blockmap a una
+# GitHub Release pública v<versión> en carlops69/EditVerse.
+
+# 2b. Alternativa CI: crear y empujar el tag v<versión> (ej. v1.0.2)
+#     y el workflow .github/workflows/build.yml compila y publica.
+#     No mezclar ambos métodos para la misma versión.
 ```
+
+Al abrirse, la versión instalada comprueba GitHub Releases en segundo plano:
+si hay una versión mayor en `latest.yml`, la descarga (puede ser diferencial,
+solo los bloques cambiados) y avisa con el banner de la app para instalarla
+con un clic. El instalador no lleva firma digital: Windows puede mostrar el
+aviso de SmartScreen en la primera instalación ("Más información →
+Ejecutar de todas formas").
 
 ## 🤝 Contribuir
 
