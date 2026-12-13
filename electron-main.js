@@ -44,7 +44,9 @@ function createWindow() {
     minHeight: 700,
     title: 'EditVerse',
     frame: false, // Titlebar propia en el renderer (una sola barra superior)
-    icon: path.join(__dirname, 'assets/icon.ico'),
+    icon: app.isPackaged
+      ? path.join(process.resourcesPath, 'assets', 'icon.ico')
+      : path.join(__dirname, 'assets', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

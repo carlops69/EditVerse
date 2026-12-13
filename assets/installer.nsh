@@ -16,8 +16,3 @@ Function .onInstSuccess
   Exec '"$INSTDIR\EditVerse.exe"'
 NoRun:
 FunctionEnd
-
-Function un.onUninstallSuccess
-  ; Limpiar registro
-  DeleteRegKey HKCU "Software\EditVerse"
-FunctionEnd

@@ -35,8 +35,7 @@
     "icon": "assets/icon.ico",
     "publisherName": "EditVerse",
     "verifyUpdateCodeSignature": false,
-    "signAndEditExecutable": false,
-    "sign": false
+    "signAndEditExecutable": false
   },
   "nsis": {
     "oneClick": false,
