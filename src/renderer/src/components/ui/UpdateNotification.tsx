@@ -78,7 +78,9 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
             initial={{ opacity: 0, y: -100 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -100 }}
-            className="fixed top-0 left-0 right-0 z-40 bg-primary-600 text-white px-4 py-3 shadow-lg"
+            onClick={updateInfo.status === 'downloaded' ? onInstall : undefined}
+            className={`fixed top-0 left-0 right-0 z-40 bg-primary-600 text-white px-4 py-3 shadow-lg ${updateInfo.status === 'downloaded' ? 'cursor-pointer' : ''}`}
+            title={updateInfo.status === 'downloaded' ? 'Instalar ahora' : undefined}
             role="status"
             aria-live="polite"
           >
@@ -138,7 +140,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                     whileHover={{ scale: 1.05 }}
                     whileTap={{ scale: 0.95 }}
                     onClick={onInstall}
-                    className="btn-primary text-sm px-3 py-1.5 bg-green-600 hover:bg-green-700"
+                    className="btn-primary text-sm px-4 py-2 bg-green-600 hover:bg-green-700"
                   >
                     <CheckCircle className="w-4 h-4 mr-1" />
                     Instalar ahora
@@ -157,7 +159,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                 <motion.button
                   whileHover={{ scale: 1.1 }}
                   whileTap={{ scale: 0.9 }}
-                  onClick={onDismiss}
+                  onClick={(e) => { e.stopPropagation(); onDismiss(); }}
                   className="p-1 rounded hover:bg-white/20 transition-colors"
                   aria-label="Descartar"
                 >

@@ -10,9 +10,6 @@ Function .onInstSuccess
   ; Crear entrada en el registro para desinstalación
   WriteRegStr HKCU "Software\EditVerse" "InstallPath" "$INSTDIR"
   WriteRegStr HKCU "Software\EditVerse" "Version" "${VERSION}"
-  
-  ; Preguntar si ejecutar la app
-  MessageBox MB_YESNO "¡EditVerse se ha instalado correctamente! ¿Desea ejecutarlo ahora?" IDYES NoRun
-  Exec '"$INSTDIR\EditVerse.exe"'
-NoRun:
+  ; Sin pregunta extra al finalizar: si la app se abre o no lo decide solo la
+  ; casilla «Ejecutar EditVerse» de la página final del instalador.
 FunctionEnd

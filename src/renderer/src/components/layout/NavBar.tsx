@@ -41,6 +41,18 @@ export function NavBar() {
           <span className="hidden sm:inline font-medium text-gray-900 dark:text-gray-100">EditVerse</span>
         </motion.div>
 
+        {/* Toggle del panel lateral (el panel está a la izquierda, el botón también) */}
+        <motion.button
+          whileHover={{ scale: 1.05 }}
+          whileTap={{ scale: 0.95 }}
+          onClick={() => setSidebarOpen(!sidebarOpen)}
+          className="toolbar-button btn-ghost shrink-0"
+          aria-label={sidebarOpen ? t('layout.hideSidebar') || 'Ocultar panel lateral' : t('layout.showSidebar') || 'Mostrar panel lateral'}
+        >
+          {sidebarOpen ? <ChevronLeft className="w-5 h-5" /> : <ChevronRight className="w-5 h-5" />}
+          <span className="toolbar-tooltip">{sidebarOpen ? (t('layout.hideSidebar') || 'Ocultar panel') : (t('layout.showSidebar') || 'Mostrar panel')}</span>
+        </motion.button>
+
         <div className="flex items-center gap-1 ml-4 border-l border-gray-200 dark:border-dark-border pl-4">
           {navItems.map((item) => (
             <motion.button
@@ -64,17 +76,6 @@ export function NavBar() {
         </div>
       </div>
 
-      {/* Toggle sidebar */}
-      <motion.button
-        whileHover={{ scale: 1.05 }}
-        whileTap={{ scale: 0.95 }}
-        onClick={() => setSidebarOpen(!sidebarOpen)}
-        className="toolbar-button btn-ghost ml-2"
-        aria-label={sidebarOpen ? t('layout.hideSidebar') || 'Ocultar panel lateral' : t('layout.showSidebar') || 'Mostrar panel lateral'}
-      >
-        {sidebarOpen ? <ChevronLeft className="w-5 h-5" /> : <ChevronRight className="w-5 h-5" />}
-        <span className="toolbar-tooltip">{sidebarOpen ? (t('layout.hideSidebar') || 'Ocultar panel') : (t('layout.showSidebar') || 'Mostrar panel')}</span>
-      </motion.button>
     </motion.header>
   );
 }

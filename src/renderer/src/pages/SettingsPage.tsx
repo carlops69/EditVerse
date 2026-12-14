@@ -61,6 +61,7 @@ export function SettingsPage() {
 
   // Captura de tecla al reprogramar un atajo
   const [capturingId, setCapturingId] = useState<string | null>(null);
+  const [shortcutScope, setShortcutScope] = useState<'photo' | 'video'>('photo');
   useEffect(() => {
     if (!capturingId) return;
     const h = (e: KeyboardEvent) => {
@@ -243,7 +244,7 @@ export function SettingsPage() {
             ].map(tab => (
               <li key={tab.id} role="presentation">
                 <button
-                  onClick={() => setActiveTab(tab.id as any)}
+                  onClick={() => { setActiveTab(tab.id as any); setCapturingId(null); }}
                   role="tab"
                   aria-selected={activeTab === tab.id}
                   className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-all duration-200 ${
@@ -429,24 +430,25 @@ export function SettingsPage() {
                     <Globe className="w-4 h-4" />
                     {t('settings.language.select')}
                   </label>
-                  <div className="space-y-2 mt-2">
+                  <div className="mt-2 grid max-w-xl gap-2 sm:grid-cols-2">
                     {LANGUAGES.map(lang => (
                       <button
                         key={lang.code}
                         onClick={() => updateSettings({ language: lang.code as any })}
-                        className={`w-full flex items-center gap-4 p-3 rounded-lg border-2 transition-all ${
+                        aria-pressed={settings.language === lang.code}
+                        className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${
                           settings.language === lang.code
                             ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/20'
                             : 'border-gray-200 dark:border-dark-border hover:border-gray-300 dark:hover:border-gray-600'
                         }`}
                       >
-                        <span className="text-2xl">{lang.flag}</span>
-                        <div className="flex-1">
-                          <p className="font-medium text-gray-900 dark:text-gray-100">{lang.nativeName}</p>
-                          <p className="text-sm text-gray-500 dark:text-gray-400">{lang.name}</p>
-                        </div>
+                        <span className="text-lg leading-none">{lang.flag}</span>
+                        <span className="min-w-0 flex-1 truncate text-sm">
+                          <span className="font-medium text-gray-900 dark:text-gray-100">{lang.nativeName}</span>{' '}
+                          <span className="text-xs uppercase text-gray-500 dark:text-gray-400">{lang.code}</span>
+                        </span>
                         {settings.language === lang.code && (
-                          <CheckCircle className="w-5 h-5 text-primary-500" />
+                          <CheckCircle className="h-4 w-4 shrink-0 text-primary-500" />
                         )}
                       </button>
                     ))}
@@ -591,72 +593,109 @@ export function SettingsPage() {
           {/* Atajos de teclado */}
           {activeTab === 'shortcuts' && (
             <SettingsSection title="Atajos de teclado">
-              <div className="space-y-6">
-                <div className="border-t border-gray-200 dark:border-dark-border pt-6">
-                  <h4 className="mb-2 font-medium text-gray-900 dark:text-gray-100">Atajos de teclado</h4>
-                  <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">
-                    Pulsa «Cambiar» y luego la tecla nueva. Los de Fotos solo funcionan en el editor de fotos y los de
-                    Vídeo en el de vídeo. Si una tecla ya está en uso en ese apartado, se avisa y no se aplica.
-                  </p>
-                  <button
-                    disabled={Object.keys(settings.shortcuts || {}).length === 0}
-                    onClick={() => updateSettings({ shortcuts: {} })}
-                    className="btn-secondary mb-5 text-sm disabled:opacity-40"
-                  >
-                    Restaurar todos los controles por defecto
-                  </button>
-                  {(['photo', 'video'] as const).map((scope) => (
-                    <div key={scope} className="mb-5">
-                      <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
-                        {scope === 'photo' ? 'Editor de fotos' : 'Editor de vídeo'}
-                      </h5>
-                      <div className="space-y-1.5">
-                        {SHORTCUT_DEFS.filter((d) => d.scope === scope).map((def) => {
-                          const bound = getBoundCode(settings.shortcuts, def.id);
-                          const custom = bound !== def.def;
-                          const capturing = capturingId === def.id;
-                          return (
-                            <div key={def.id} className="flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-gray-50 dark:hover:bg-dark-hover">
-                              <span className="flex-1 text-sm text-gray-700 dark:text-gray-200">{def.label}</span>
-                              <kbd
-                                className={`rounded-md border px-2 py-0.5 font-mono text-xs ${
-                                  capturing
-                                    ? 'border-primary-500 bg-primary-100 text-primary-700 dark:bg-primary-900/40 dark:text-primary-200'
-                                    : 'border-gray-300 bg-gray-100 text-gray-700 dark:border-dark-border dark:bg-dark-hover dark:text-gray-200'
-                                }`}
-                              >
-                                {capturing ? 'Pulsa una tecla… (Esc cancela)' : codeLabel(bound)}
-                              </kbd>
-                              <button onClick={() => setCapturingId(capturing ? null : def.id)} className="btn-secondary px-2 py-1 text-xs">
-                                {capturing ? 'Cancelar' : 'Cambiar'}
-                              </button>
-                              {custom && (
-                                <button
-                                  title="Restablecer esta tecla"
-                                  aria-label={`Restablecer ${def.label}`}
-                                  onClick={() => {
-                                    const next = { ...(settings.shortcuts || {}) };
-                                    delete next[def.id];
-                                    updateSettings({ shortcuts: next });
-                                  }}
-                                  className="rounded p-1 text-gray-400 hover:text-primary-600"
-                                >
-                                  <RotateCcw className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+              <div className="max-w-3xl space-y-4">
+                <p className="text-sm text-gray-500 dark:text-gray-400">
+                  Cada apartado va por separado: los de Fotos solo funcionan en el editor de fotos y los de
+                  Vídeo en el de vídeo. Pulsa «Cambiar» y luego la tecla nueva; si ya está en uso en ese
+                  apartado, se avisa y no se aplica.
+                </p>
+
+                <div className="inline-flex gap-1 rounded-lg border border-gray-200 p-1 dark:border-dark-border" role="tablist" aria-label="Ámbito de los atajos">
+                  {([['photo', 'Fotos'], ['video', 'Vídeo']] as const).map(([scope, label]) => (
+                    <button
+                      key={scope}
+                      role="tab"
+                      aria-selected={shortcutScope === scope}
+                      onClick={() => { setShortcutScope(scope); setCapturingId(null); }}
+                      className={`rounded-md px-4 py-1.5 text-sm font-medium transition-colors ${
+                        shortcutScope === scope
+                          ? 'bg-primary-600 text-white'
+                          : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-hover'
+                      }`}
+                    >
+                      {label}
+                    </button>
                   ))}
-                  <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">Combinaciones fijas</h5>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 p-4 dark:border-dark-border">
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <h4 className="font-medium text-gray-900 dark:text-gray-100">
+                      {shortcutScope === 'photo' ? 'Atajos de Fotos' : 'Atajos de Vídeo'}
+                    </h4>
+                    <button
+                      disabled={!SHORTCUT_DEFS.filter((d) => d.scope === shortcutScope).some((d) => getBoundCode(settings.shortcuts, d.id) !== d.def)}
+                      onClick={() => {
+                        const next = { ...(settings.shortcuts || {}) };
+                        SHORTCUT_DEFS.filter((d) => d.scope === shortcutScope).forEach((d) => { delete next[d.id]; });
+                        updateSettings({ shortcuts: next });
+                        setCapturingId(null);
+                      }}
+                      className="btn-secondary text-xs disabled:opacity-40"
+                    >
+                      Restaurar esta sección
+                    </button>
+                  </div>
                   <div className="space-y-1.5">
-                    {FIXED_SHORTCUTS.map((f) => (
+                    {SHORTCUT_DEFS.filter((d) => d.scope === shortcutScope).map((def) => {
+                      const bound = getBoundCode(settings.shortcuts, def.id);
+                      const custom = bound !== def.def;
+                      const capturing = capturingId === def.id;
+                      return (
+                        <div key={def.id} className="flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-gray-50 dark:hover:bg-dark-hover">
+                          <span className="flex-1 text-sm text-gray-700 dark:text-gray-200">{def.label}</span>
+                          <kbd
+                            className={`rounded-md border px-2 py-0.5 font-mono text-xs ${
+                              capturing
+                                ? 'border-primary-500 bg-primary-100 text-primary-700 dark:bg-primary-900/40 dark:text-primary-200'
+                                : 'border-gray-300 bg-gray-100 text-gray-700 dark:border-dark-border dark:bg-dark-hover dark:text-gray-200'
+                            }`}
+                          >
+                            {capturing ? 'Pulsa una tecla… (Esc cancela)' : codeLabel(bound)}
+                          </kbd>
+                          <button onClick={() => setCapturingId(capturing ? null : def.id)} className="btn-secondary px-2 py-1 text-xs">
+                            {capturing ? 'Cancelar' : 'Cambiar'}
+                          </button>
+                          {custom && (
+                            <button
+                              title="Restablecer esta tecla"
+                              aria-label={`Restablecer ${def.label}`}
+                              onClick={() => {
+                                const next = { ...(settings.shortcuts || {}) };
+                                delete next[def.id];
+                                updateSettings({ shortcuts: next });
+                              }}
+                              className="rounded p-1 text-gray-400 hover:text-primary-600"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">
+                    Combinaciones fijas de {shortcutScope === 'photo' ? 'Fotos' : 'Vídeo'}
+                  </h5>
+                  <div className="space-y-1.5">
+                    {FIXED_SHORTCUTS.filter((f) => f.scope === shortcutScope).map((f) => (
                       <div key={f.label} className="flex items-center gap-3 px-3 py-1.5">
-                        <span className="flex-1 text-sm text-gray-500 dark:text-gray-400">
-                          {f.label} <span className="text-xs">({f.scope === 'photo' ? 'Fotos' : f.scope === 'video' ? 'Vídeo' : 'Ambos'})</span>
-                        </span>
+                        <span className="flex-1 text-sm text-gray-500 dark:text-gray-400">{f.label}</span>
+                        <span className="font-mono text-xs text-gray-500 dark:text-gray-400">{f.keys}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <h5 className="mb-2 text-xs font-semibold uppercase tracking-wider text-gray-400">Combinaciones fijas de ambos</h5>
+                  <div className="space-y-1.5">
+                    {FIXED_SHORTCUTS.filter((f) => f.scope === 'general').map((f) => (
+                      <div key={f.label} className="flex items-center gap-3 px-3 py-1.5">
+                        <span className="flex-1 text-sm text-gray-500 dark:text-gray-400">{f.label}</span>
                         <span className="font-mono text-xs text-gray-500 dark:text-gray-400">{f.keys}</span>
                       </div>
                     ))}

@@ -144,7 +144,8 @@ export function PhotoEditorPage() {
   // Estado del editor
   const [activeTool, setActiveTool] = useState<'select' | 'crop' | 'rotate' | 'filter' | 'adjust' | 'text' | 'draw' | 'sticker'>('select');
   const [canvasScale, setCanvasScale] = useState(1);
-  const [canvasOffset, setCanvasOffset] = useState({ x: 0, y: 0 });
+  const canvasScaleRef = useRef(1);
+  canvasScaleRef.current = canvasScale;
   type DrawPath = { id: string; points: {x: number, y: number}[]; color: string; size: number; opacity: number; style?: 'pen' | 'marker' | 'neon' };
   type TextItem = {
     id: string; text: string; x: number; y: number; fontSize: number; fontFamily: string;
@@ -192,7 +193,8 @@ export function PhotoEditorPage() {
   const [drawSize, setDrawSize] = useState(5);
   const [drawOpacity, setDrawOpacity] = useState(1);
   const [isDrawing, setIsDrawing] = useState(false);
-  const [currentPath, setCurrentPath] = useState<{x: number, y: number}[]>([]);
+  // El trazo en vivo vive en un ref (sin renders de React en cada movimiento)
+  const currentPathRef = useRef<{x: number, y: number}[]>([]);
   const [drawMode, setDrawMode] = useState<'brush' | 'eraser'>('brush');
   const [brushStyle, setBrushStyle] = useState<'pen' | 'marker' | 'neon'>('pen');
   const [shapeColor, setShapeColor] = useState('#0ea5e9');
@@ -211,6 +213,17 @@ export function PhotoEditorPage() {
   const stickerInputRef = useRef<HTMLInputElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const stickerImgCacheRef = useRef(new Map<string, HTMLImageElement>());
+  // Cachés de rendimiento: base ya filtrada, tinta reutilizable, snapshot PNG de la base
+  const baseCacheRef = useRef<{ src: any; key: string; canvas: HTMLCanvasElement } | null>(null);
+  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseSnapCacheRef = useRef<{ src: any; width: number; height: number; dataUrl: string } | null>(null);
+  const skipRedrawRef = useRef(0); // hasta cuándo (timestamp) saltarse el repintado del efecto
+  const previewRafRef = useRef(0);
+  const storeSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const storeSyncPendingRef = useRef<{ pid: string; canvas: HTMLCanvasElement } | null>(null);
+  const redrawFnRef = useRef<any>(null);
+  const restoreTokenRef = useRef(0);
+  const zoomRafRef = useRef(0);
   const lastFitProjectRef = useRef<string | null>(null);
   const initializedProjectRef = useRef<string | null>(null);
 
@@ -273,23 +286,16 @@ export function PhotoEditorPage() {
     }
   }, [currentPhotoProject?.id]);
 
-  // Ajustar canvas al wrapper
+  // Ajustar canvas al contenedor de scroll (nunca al propio wrapper: su tamaño
+  // ya es canvas*escala, medirlo es un círculo vicioso que descentraba el puntero)
   const fitCanvasToWrapper = useCallback(() => {
-    if (!canvasRef.current || !wrapperRef.current) return;
-    
     const canvas = canvasRef.current;
-    const wrapper = wrapperRef.current;
-    const wrapperRect = wrapper.getBoundingClientRect();
-    
-    const scaleX = (wrapperRect.width - 40) / canvas.width;
-    const scaleY = (wrapperRect.height - 40) / canvas.height;
-    const scale = Math.min(scaleX, scaleY, 1);
-    
-    setCanvasScale(scale);
-    setCanvasOffset({
-      x: (wrapperRect.width - canvas.width * scale) / 2,
-      y: (wrapperRect.height - canvas.height * scale) / 2,
-    });
+    const scroller = canvasScrollRef.current;
+    if (!canvas || !scroller || !canvas.width || !canvas.height) return;
+    const availW = Math.max(50, scroller.clientWidth - 32);
+    const availH = Math.max(50, scroller.clientHeight - 32);
+    const scale = Math.min(availW / canvas.width, availH / canvas.height, 1);
+    if (isFinite(scale) && scale > 0) setCanvasScale(scale);
   }, []);
 
   // --- Base e overlays ---
@@ -338,7 +344,7 @@ export function PhotoEditorPage() {
     const paths = ov?.drawPaths ?? drawPaths;
     const texts = ov?.textElements ?? textElements;
     const stickersAll = ov?.stickers ?? stickers;
-    const livePath = ov?.currentPath ?? currentPath;
+    const livePath = ov?.currentPath ?? currentPathRef.current;
 
     // Rotación fina: se aplica solo al dibujar; la imagen base no se toca
     // hasta que una operación hornea la base (rotar 90°, recortar...)
@@ -354,6 +360,18 @@ export function PhotoEditorPage() {
       canvas.height = img.height;
     }
 
+    // Caché de la base ya filtrada: dibujar/añadir textos no repite filtros ni
+    // la pasada por píxeles; solo se reconstruye si cambia base/filtro/ajustes/fina.
+    const adjForCache = { ...cloneDefaultAdjustments(), ...adjustments };
+    const cacheKey = [activeFilter, filterIntensity, ov?.fineAngle ?? fineAngle, JSON.stringify(adjForCache)].join('|');
+    const cachedBase = baseCacheRef.current;
+    const useCachedBase = !!cachedBase && cachedBase.src === img && cachedBase.key === cacheKey
+      && cachedBase.canvas.width === canvas.width && cachedBase.canvas.height === canvas.height;
+    if (useCachedBase) {
+      ctx.filter = 'none';
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(cachedBase.canvas, 0, 0);
+    } else {
     // Limpiar
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     
@@ -472,13 +490,24 @@ export function PhotoEditorPage() {
       }
       ctx.putImageData(imageData, 0, 0);
     }
+    // Guardar copia de la base recién filtrada para los próximos repintados
+    {
+      const copy = document.createElement('canvas');
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      copy.getContext('2d')!.drawImage(canvas, 0, 0);
+      baseCacheRef.current = { src: img, key: cacheKey, canvas: copy };
+    }
+    } // fin else (sin caché)
 
     // Dibujo en capa intermedia de solo-tinta: el borrador limpia ahí dentro,
     // nunca sobre la foto (antes dejaba un agujero transparente).
-    const ink = document.createElement('canvas');
-    ink.width = canvas.width;
-    ink.height = canvas.height;
+    let ink = inkCanvasRef.current;
+    if (!ink) { ink = document.createElement('canvas'); inkCanvasRef.current = ink; }
+    if (ink.width !== canvas.width || ink.height !== canvas.height) { ink.width = canvas.width; ink.height = canvas.height; }
     const ictx = ink.getContext('2d')!;
+    ictx.setTransform(1, 0, 0, 1, 0, 0);
+    ictx.clearRect(0, 0, ink.width, ink.height);
     const strokeOnInk = (path: DrawPath, erase: boolean) => {
       if (path.points.length < 2) return;
       ictx.save();
@@ -503,9 +532,10 @@ export function PhotoEditorPage() {
     // Los overlays viven en el espacio de la base: con rotación fina se giran
     // igual que ella para que la vista previa coincida con el horneado final.
     if (fineRad !== 0) {
+      // Mismo centro que la base: centro expandido → rotar → centro de la imagen fuente
       ictx.translate(canvas.width / 2, canvas.height / 2);
       ictx.rotate(fineRad);
-      ictx.translate(-canvas.width / 2, -canvas.height / 2);
+      ictx.translate(-img.width / 2, -img.height / 2);
     }
     paths.forEach(path => strokeOnInk(path, path.color === 'rgba(0,0,0,0)'));
     if (livePath.length >= 2) {
@@ -529,7 +559,7 @@ export function PhotoEditorPage() {
     if (fineRad !== 0) {
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.rotate(fineRad);
-      ctx.translate(-canvas.width / 2, -canvas.height / 2);
+      ctx.translate(-img.width / 2, -img.height / 2);
     }
     ctx.filter = 'none';
 
@@ -608,7 +638,25 @@ export function PhotoEditorPage() {
 
     // (El marco de recorte es solo UI DOM: CropOverlay. No se dibuja en el canvas para que nunca se hornee en exports/historial.)
 
-  }, [activeFilter, filterIntensity, adjustments, drawPaths, currentPath, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, fineAngle]);
+  }, [activeFilter, filterIntensity, adjustments, drawPaths, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, fineAngle]);
+  redrawFnRef.current = redrawCanvas;
+
+  // Vuelca el compuesto capturado al store (con debounce desde saveToHistory).
+  // La foto se captura al programar (copia del canvas), nunca al disparar el
+  // timer: si cambias de proyecto en la ventana, no se mezcla el canvas nuevo.
+  const flushStoreSync = () => {
+    if (storeSyncTimerRef.current) { clearTimeout(storeSyncTimerRef.current); storeSyncTimerRef.current = null; }
+    const pending = storeSyncPendingRef.current;
+    storeSyncPendingRef.current = null;
+    if (pending) {
+      updatePhotoProject(pending.pid, {
+        imageData: pending.canvas.toDataURL('image/png'),
+        width: pending.canvas.width,
+        height: pending.canvas.height,
+      });
+    }
+  };
+  useEffect(() => () => { flushStoreSync(); }, []); // al desmontar, no perder el último estado
 
   // Guardar en historial: entrada = imagen base + overlays completos.
   // Se captura la base desde imageRef (no el canvas compuesto), así al
@@ -630,7 +678,14 @@ export function PhotoEditorPage() {
       && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([merged.drawPaths, merged.textElements, merged.stickers])) {
       return;
     }
-    const snap = sourceDataUrl(imageRef.current);
+    // Snapshot PNG de la base cacheado por identidad de la fuente: los commits
+    // de texto/dibujo reutilizan la cadena en vez de re-codificar la foto entera.
+    let snap = baseSnapCacheRef.current;
+    if (!snap || snap.src !== imageRef.current || snap.width !== dims.width || snap.height !== dims.height) {
+      const encoded = sourceDataUrl(imageRef.current);
+      snap = { src: imageRef.current, width: encoded.width, height: encoded.height, dataUrl: encoded.dataUrl };
+      baseSnapCacheRef.current = snap;
+    }
     const entry: HistoryEntry = {
       imageData: snap.dataUrl, width: snap.width, height: snap.height,
       drawPaths: merged.drawPaths, textElements: merged.textElements, stickers: merged.stickers,
@@ -650,12 +705,17 @@ export function PhotoEditorPage() {
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: true }));
     // El store guarda el COMPUESTO (canvas ya redibujado): al salir y volver
     // al editor, el proyecto se recarga desde ahí y se ve todo tal cual.
+    // En debounce: varios commits seguidos = un solo volcado al store/localStorage.
     if (currentPhotoProject) {
-      updatePhotoProject(currentPhotoProject.id, {
-        imageData: canvasRef.current.toDataURL('image/png'),
-        width: canvasRef.current.width,
-        height: canvasRef.current.height,
-      });
+      // Si había un volcado pendiente de OTRO proyecto, se aplica ya (no se pierde ni se mezcla)
+      if (storeSyncPendingRef.current && storeSyncPendingRef.current.pid !== currentPhotoProject.id) flushStoreSync();
+      const copy = document.createElement('canvas');
+      copy.width = canvasRef.current.width;
+      copy.height = canvasRef.current.height;
+      copy.getContext('2d')!.drawImage(canvasRef.current, 0, 0);
+      storeSyncPendingRef.current = { pid: currentPhotoProject.id, canvas: copy };
+      if (storeSyncTimerRef.current) clearTimeout(storeSyncTimerRef.current);
+      storeSyncTimerRef.current = setTimeout(() => flushStoreSync(), 200);
     }
   }, [currentPhotoProject, updatePhotoProject, fineAngle]);
 
@@ -663,6 +723,7 @@ export function PhotoEditorPage() {
   const updateOverlaysLive = (next: Partial<OverlayState>) => {
     const merged = applyOverlays(next);
     redrawCanvas({ ...merged, fineAngle });
+    skipRedrawRef.current = performance.now() + 90;
     return merged;
   };
 
@@ -672,6 +733,7 @@ export function PhotoEditorPage() {
     const merged = applyOverlays(next);
     const fine = fineOverride ?? fineAngle;
     redrawCanvas({ ...merged, fineAngle: fine, currentPath: [] });
+    skipRedrawRef.current = performance.now() + 90; // el efecto no repite este repintado (con caducidad, por si no llega a correr)
     saveToHistory(merged, fine, force);
     return merged;
   };
@@ -688,8 +750,10 @@ export function PhotoEditorPage() {
 
   // Deshacer/Rehacer: restauran base + textos + stickers + dibujo + rotación fina
   const restoreEntry = useCallback((entry: HistoryEntry) => {
+    const token = ++restoreTokenRef.current;
     const img = document.createElement('img');
     img.onload = () => {
+      if (token !== restoreTokenRef.current) return; // un undo más rápido ya ganó
       if (!canvasRef.current) return;
       imageRef.current = img as any;
       drawPathsRef.current = entry.drawPaths ?? [];
@@ -781,7 +845,7 @@ export function PhotoEditorPage() {
         else if (code === bound('photo.tool.sticker')) selectTool('sticker');
         else if (code === bound('photo.brush.smaller')) setDrawSize((s) => Math.max(1, s - 2));
         else if (code === bound('photo.brush.bigger')) setDrawSize((s) => Math.min(50, s + 2));
-        else if (code === 'Space' && !e.repeat && !target?.closest?.('button')) { e.preventDefault(); setSpacePan(true); }
+        else if (code === 'Space' && !e.repeat) { e.preventDefault(); setSpacePan(true); }
       }
       // Escribiendo en un campo: las teclas son del campo (texto, Supr, Ctrl+Z nativos)
       if (inField) return;
@@ -803,10 +867,16 @@ export function PhotoEditorPage() {
     };
     
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (eventCode(e) === 'Space') setSpacePan(false);
+      if (eventCode(e) === 'Space') {
+        // Sin esto, un botón con foco se activaría con la barra al soltarla
+        e.preventDefault();
+        setSpacePan(false);
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    const onBlur = () => setSpacePan(false); // si se pierde el foco con Espacio pulsado, no dejar el pan pegado
+    window.addEventListener('blur', onBlur);
     window.addEventListener('resize', fitCanvasToWrapper);
     
     // Escuchar eventos del menú
@@ -835,6 +905,7 @@ export function PhotoEditorPage() {
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', onBlur);
       window.removeEventListener('resize', fitCanvasToWrapper);
       window.removeEventListener('photo:new-project', handleNewProject as EventListener);
       window.removeEventListener('photo:open-project', handleOpenProject as EventListener);
@@ -848,7 +919,10 @@ export function PhotoEditorPage() {
   // Redibujar cuando cambian las propiedades (throttle a un frame por rAF:
   // arrastrar un slider dispara muchos cambios en el mismo frame)
   useEffect(() => {
-    const id = requestAnimationFrame(() => redrawCanvas());
+    const id = requestAnimationFrame(() => {
+      if (performance.now() < skipRedrawRef.current) return;
+      redrawCanvas();
+    });
     return () => cancelAnimationFrame(id);
   }, [redrawCanvas]);
 
@@ -879,15 +953,33 @@ export function PhotoEditorPage() {
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: photoStateHash() !== savedStateRef.current }));
   }, [adjustments, activeFilter, filterIntensity, textElements, drawPaths, stickers, fineAngle, historyIndex, currentPhotoProject?.id]);
 
-  // Zoom con Ctrl+rueda sobre el lienzo (Photoshop)
+  // Zoom con Ctrl+rueda anclado al cursor (la imagen crece desde donde miras)
   useEffect(() => {
     const el = canvasScrollRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        setCanvasScale((s) => Math.max(0.05, Math.min(4, s * (e.deltaY < 0 ? 1.1 : 0.9))));
-      }
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const oldScale = canvasScaleRef.current || 1;
+      const newScale = Math.max(0.05, Math.min(4, oldScale * (e.deltaY < 0 ? 1.1 : 0.9)));
+      if (newScale === oldScale) return;
+      canvasScaleRef.current = newScale;
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const pad = 16; // p-4 del contenedor
+      const innerX = el.scrollLeft + mx - pad;
+      const innerY = el.scrollTop + my - pad;
+      const ratio = newScale / oldScale;
+      setCanvasScale(newScale);
+      if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
+      zoomRafRef.current = requestAnimationFrame(() => {
+        zoomRafRef.current = requestAnimationFrame(() => {
+          zoomRafRef.current = 0;
+          el.scrollLeft = pad + innerX * ratio - mx;
+          el.scrollTop = pad + innerY * ratio - my;
+        });
+      });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -1173,27 +1265,31 @@ export function PhotoEditorPage() {
   // Handlers de dibujo
   const getCanvasCoords = (e: React.MouseEvent | React.TouchEvent) => {
     const canvas = canvasRef.current;
-    const wrapper = wrapperRef.current;
-    if (!canvas || !wrapper) return { x: 0, y: 0 };
-    
-    const rect = wrapper.getBoundingClientRect();
+    if (!canvas) return { x: 0, y: 0 };
+
+    // Desde el rectángulo REAL del canvas (incluye zoom y scroll): inmune a
+    // recortes, cambios de escala y al antiguo offset fantasma que descentraba.
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
-    
-    let x = (clientX - rect.left - canvasOffset.x) / canvasScale;
-    let y = (clientY - rect.top - canvasOffset.y) / canvasScale;
+
+    let x = ((clientX - rect.left) / rect.width) * canvas.width;
+    let y = ((clientY - rect.top) / rect.height) * canvas.height;
     // El click llega en el marco visible (con rotación fina); los overlays se
     // guardan en el espacio de la base: deshacer la rotación alrededor del centro.
     if (fineAngle) {
+      // Inversa del transform de dibujo: centro visible (expandido) → centro de la base
       const rad = (fineAngle * Math.PI) / 180;
-      const cx = canvas.width / 2;
-      const cy = canvas.height / 2;
-      const dx = x - cx;
-      const dy = y - cy;
+      const src: any = imageRef.current;
+      const sw = src?.naturalWidth || src?.width || canvas.width;
+      const sh = src?.naturalHeight || src?.height || canvas.height;
+      const dx = x - canvas.width / 2;
+      const dy = y - canvas.height / 2;
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
-      x = cx + dx * cos + dy * sin;
-      y = cy - dx * sin + dy * cos;
+      x = sw / 2 + dx * cos + dy * sin;
+      y = sh / 2 - dx * sin + dy * cos;
     }
     return { x, y };
   };
@@ -1232,6 +1328,49 @@ export function PhotoEditorPage() {
       }
     }
     return null;
+  };
+
+  // Trazo en vivo: de espacio-base a espacio-visible (para pintar el preview sin repintar todo)
+  const toDisplayPt = (p: { x: number; y: number }) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !fineAngle) return p;
+    const rad = (fineAngle * Math.PI) / 180;
+    const { width: sw, height: sh } = sourceSize(imageRef.current);
+    const dx = p.x - sw / 2;
+    const dy = p.y - sh / 2;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    return { x: canvas.width / 2 + dx * cos - dy * sin, y: canvas.height / 2 + dx * sin + dy * cos };
+  };
+
+  const drawLiveSegment = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d')!;
+    const pa = toDisplayPt(a);
+    const pb = toDisplayPt(b);
+    ctx.save();
+    ctx.filter = 'none';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = drawColor;
+    ctx.globalAlpha = drawOpacity;
+    ctx.lineWidth = drawSize;
+    if (brushStyle === 'marker') { ctx.lineWidth = drawSize * 2.4; ctx.globalAlpha = drawOpacity * 0.55; }
+    else if (brushStyle === 'neon') { ctx.lineWidth = drawSize * 0.7; ctx.shadowColor = drawColor; ctx.shadowBlur = drawSize * 2.2; }
+    ctx.beginPath();
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const schedulePreviewRedraw = () => {
+    if (previewRafRef.current) return;
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = 0;
+      (redrawFnRef.current || redrawCanvas)();
+    });
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
@@ -1285,26 +1424,35 @@ export function PhotoEditorPage() {
       return;
     }
     const coords = getCanvasCoords(e);
-    setCurrentPath([coords]);
+    currentPathRef.current = [coords];
     setIsDrawing(true);
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    if (drawMode === 'brush') drawLiveSegment(coords, coords);
+    else schedulePreviewRedraw();
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
     if (!isDrawing || activeTool !== 'draw') return;
     const coords = getCanvasCoords(e);
-    setCurrentPath(prev => [...prev, coords]);
+    const prev = currentPathRef.current[currentPathRef.current.length - 1];
+    currentPathRef.current.push(coords);
+    if (drawMode === 'eraser') schedulePreviewRedraw();
+    else if (prev) drawLiveSegment(prev, coords);
   };
 
   const handlePointerUp = () => {
     if (!isDrawing || activeTool !== 'draw') return;
-    if (currentPath.length >= 2) {
+    // Un preview pendiente del borrador no debe repintar DESPUÉS del commit (revertiría el borrado)
+    if (previewRafRef.current) { cancelAnimationFrame(previewRafRef.current); previewRafRef.current = 0; }
+    const pts = currentPathRef.current;
+    if (pts.length >= 1) {
+      const points = pts.length === 1 ? [pts[0], pts[0]] : pts; // un toque = un punto (con punta redonda se ve)
       const newPath: DrawPath = drawMode === 'eraser'
-        ? { id: nextId('path'), points: currentPath, color: 'rgba(0,0,0,0)', size: drawSize, opacity: 1 }
-        : { id: nextId('path'), points: currentPath, color: drawColor, style: brushStyle, size: drawSize, opacity: drawOpacity };
+        ? { id: nextId('path'), points, color: 'rgba(0,0,0,0)', size: drawSize, opacity: 1 }
+        : { id: nextId('path'), points, color: drawColor, style: brushStyle, size: drawSize, opacity: drawOpacity };
       commitOverlays({ drawPaths: [...drawPathsRef.current, newPath] });
     }
-    setCurrentPath([]);
+    currentPathRef.current = [];
     setIsDrawing(false);
   };
 
@@ -1544,10 +1692,10 @@ export function PhotoEditorPage() {
         </div>
 
       {/* Canvas principal */}
-      <div ref={canvasScrollRef} className="flex-1 flex items-center justify-center overflow-auto bg-gray-200 dark:bg-gray-800 p-4">
-        <div 
-          ref={wrapperRef} 
-          className="canvas-wrapper checkerboard-dark"
+      <div ref={canvasScrollRef} className="flex-1 flex overflow-auto bg-gray-200 dark:bg-gray-800 p-4">
+        <div
+          ref={wrapperRef}
+          className="canvas-wrapper checkerboard-dark m-auto shrink-0"
           style={{
             width: canvasRef.current ? canvasRef.current.width * canvasScale : 'auto',
             height: canvasRef.current ? canvasRef.current.height * canvasScale : 'auto',
