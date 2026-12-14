@@ -3,6 +3,7 @@ const { autoUpdater } = require('electron-updater');
 const log = require('electron-log');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 
 // Configurar logging
@@ -27,6 +28,7 @@ if (!app.isPackaged) {
 // Mantener referencia global de la ventana
 let mainWindow = null;
 let isQuitting = false;
+let updateDownloaded = false;
 
 // Configuración de la app
 const APP_CONFIG = {
@@ -469,7 +471,29 @@ ipcMain.handle('updater:download', async () => {
 
 ipcMain.handle('updater:install', async () => {
   isQuitting = true;
-  autoUpdater.quitAndInstall(false, true);
+  log.info('[update] install solicitado, descargada en sesión:', updateDownloaded);
+  try {
+    autoUpdater.quitAndInstall(false, true);
+    log.info('[update] quitAndInstall llamado');
+  } catch (error) {
+    log.error('[update] quitAndInstall falló:', error);
+  }
+  // Plan B: si quitAndInstall no arrancó el instalador (p. ej. estado perdido
+  // tras reiniciar la app), lanzar el instalador ya descargado en la caché.
+  setTimeout(() => {
+    try {
+      const cacheDir = path.join(os.homedir(), 'AppData', 'Local', 'editverse-updater', 'pending');
+      const exe = fs.readdirSync(cacheDir).find((f) => f.toLowerCase().endsWith('.exe'));
+      if (!exe) { log.error('[update] plan B: sin instalador en caché'); return; }
+      log.info('[update] plan B: lanzando', exe);
+      const { spawn } = require('child_process');
+      spawn(path.join(cacheDir, exe), ['/S'], { detached: true, stdio: 'ignore' }).unref();
+      setTimeout(() => app.quit(), 800);
+    } catch (e) {
+      log.error('[update] plan B falló:', e);
+    }
+  }, 2000);
+  return { success: true };
 });
 
 ipcMain.on('window:minimize', () => {
@@ -525,6 +549,7 @@ autoUpdater.on('download-progress', (progress) => {
 });
 
 autoUpdater.on('update-downloaded', (info) => {
+  updateDownloaded = true;
   log.info('Actualización descargada:', info.version);
   mainWindow?.webContents.send('updater:status', { 
     status: 'downloaded', 
