@@ -10,6 +10,7 @@ import {
   ChevronLeft, 
   ChevronRight,
 } from 'lucide-react';
+import iconUrl from '../../assets/icon.png';
 
 export function NavBar() {
   const { t } = useTranslation();
@@ -33,11 +34,11 @@ export function NavBar() {
         <motion.div
           initial={{ opacity: 0, x: -20 }}
           animate={{ opacity: 1, x: 0 }}
-          className="flex items-center gap-2 px-3 py-2 rounded-lg bg-primary-600 text-white cursor-pointer hover:bg-primary-700 transition-colors"
+          className="flex items-center gap-2 px-1 py-1 rounded-lg cursor-pointer hover:bg-gray-100 dark:hover:bg-dark-hover transition-colors"
           onClick={() => setActiveView('home')}
         >
-          <span className="font-bold text-lg">EV</span>
-          <span className="hidden sm:inline font-medium">EditVerse</span>
+          <img src={iconUrl} alt="" className="h-7 w-7 rounded-md" />
+          <span className="hidden sm:inline font-medium text-gray-900 dark:text-gray-100">EditVerse</span>
         </motion.div>
 
         <div className="flex items-center gap-1 ml-4 border-l border-gray-200 dark:border-dark-border pl-4">

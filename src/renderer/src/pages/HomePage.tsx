@@ -5,6 +5,7 @@ import { useAppStore, useElectron } from '../store';
 import { createPhotoProjectFromFile, createVideoClipFromFile, createVideoProject } from '../lib/mediaImport';
 import { useToast } from '../components/ui/ToastContainer';
 import { Image, Video, FileImage, FileVideo, Plus, ArrowRight, Sparkles, Zap, Heart, Shield } from 'lucide-react';
+import logoUrl from '../assets/logo.png';
 
 export function HomePage() {
   const { t } = useTranslation();
@@ -129,24 +130,16 @@ export function HomePage() {
         </div>
 
         <div className="relative z-10 max-w-4xl w-full text-center">
-          {/* Logo animado */}
-          <motion.div
+          {/* Logo */}
+          <motion.img
+            src={logoUrl}
+            alt="EditVerse"
             initial={{ scale: 0.8, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             transition={{ duration: 0.6, ease: 'easeOut' }}
-            className="inline-flex items-center justify-center w-24 h-24 rounded-2xl bg-gradient-to-br from-primary-600 to-blue-600 mb-8 shadow-2xl"
-          >
-            <span className="text-4xl font-bold text-white">EV</span>
-          </motion.div>
-
-          <motion.h1
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.2, duration: 0.5 }}
-            className="text-5xl md:text-7xl font-bold tracking-tight bg-gradient-to-r from-gray-900 via-primary-600 to-blue-600 bg-clip-text text-transparent mb-6"
-          >
-            {t('home.title')}
-          </motion.h1>
+            className="mx-auto mb-8 w-64 max-w-full rounded-2xl shadow-2xl"
+          />
+          <h1 className="sr-only">{t('home.title')}</h1>
 
           <motion.p
             initial={{ opacity: 0, y: 20 }}

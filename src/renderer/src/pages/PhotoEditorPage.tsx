@@ -134,8 +134,7 @@ export function PhotoEditorPage() {
     currentPhotoProject, 
     setCurrentPhotoProject, 
     addPhotoProject, 
-    updatePhotoProject, 
-    addPhotoHistory,
+    updatePhotoProject,
     activeView,
   } = useAppStore();
   const { showToast, hideToast } = useToast();
@@ -146,7 +145,19 @@ export function PhotoEditorPage() {
   const [activeTool, setActiveTool] = useState<'select' | 'crop' | 'rotate' | 'filter' | 'adjust' | 'text' | 'draw' | 'sticker'>('select');
   const [canvasScale, setCanvasScale] = useState(1);
   const [canvasOffset, setCanvasOffset] = useState({ x: 0, y: 0 });
-  const [history, setHistory] = useState<{imageData: string, width: number, height: number, drawPaths?: DrawPath[]}[]>([]);
+  type DrawPath = { id: string; points: {x: number, y: number}[]; color: string; size: number; opacity: number; style?: 'pen' | 'marker' | 'neon' };
+  type TextItem = {
+    id: string; text: string; x: number; y: number; fontSize: number; fontFamily: string;
+    color: string; align: 'left' | 'center' | 'right'; rotation: number;
+    bold?: boolean; italic?: boolean; underline?: boolean; stroke?: boolean; shadow?: boolean; opacity?: number;
+  };
+  type StickerItem = {
+    id: string; imageData: string; x: number; y: number; width: number; height: number;
+    rotation: number; scale: number; opacity?: number; flipH?: boolean;
+  };
+  type OverlayState = { drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[] };
+  type HistoryEntry = { imageData: string; width: number; height: number; drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[]; fineAngle: number };
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   
   // Crop
@@ -162,31 +173,21 @@ export function PhotoEditorPage() {
   const [adjustments, setAdjustments] = useState(() => cloneDefaultAdjustments());
   
   // Texto
-  const [textElements, setTextElements] = useState<Array<{
-    id: string;
-    text: string;
-    x: number;
-    y: number;
-    fontSize: number;
-    fontFamily: string;
-    color: string;
-    align: 'left' | 'center' | 'right';
-    rotation: number;
-    bold?: boolean;
-    italic?: boolean;
-    underline?: boolean;
-    stroke?: boolean;
-    shadow?: boolean;
-    opacity?: number;
-  }>>([]);
+  const [textElements, setTextElements] = useState<TextItem[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [isAddingText, setIsAddingText] = useState(false);
   
   // Dibujo
-  type DrawPath = { id: string; points: {x: number, y: number}[]; color: string; size: number; opacity: number; style?: 'pen' | 'marker' | 'neon' };
   const [drawPaths, setDrawPaths] = useState<DrawPath[]>([]);
   const drawPathsRef = useRef<DrawPath[]>([]);
   useEffect(() => { drawPathsRef.current = drawPaths; }, [drawPaths]);
+  const textRef = useRef<TextItem[]>([]);
+  useEffect(() => { textRef.current = textElements; }, [textElements]);
+  const stickerRef = useRef<StickerItem[]>([]);
+  const historyRef = useRef<HistoryEntry[]>([]);
+  const historyIndexRef = useRef(-1);
+  const idCounterRef = useRef(0);
+  const nextId = (prefix: string) => `${prefix}-${Date.now()}-${++idCounterRef.current}`;
   const [drawColor, setDrawColor] = useState('#000000');
   const [drawSize, setDrawSize] = useState(5);
   const [drawOpacity, setDrawOpacity] = useState(1);
@@ -197,18 +198,8 @@ export function PhotoEditorPage() {
   const [shapeColor, setShapeColor] = useState('#0ea5e9');
   
   // Stickers
-  const [stickers, setStickers] = useState<Array<{
-    id: string;
-    imageData: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    rotation: number;
-    scale: number;
-    opacity?: number;
-    flipH?: boolean;
-  }>>([]);
+  const [stickers, setStickers] = useState<StickerItem[]>([]);
+  useEffect(() => { stickerRef.current = stickers; }, [stickers]);
   const [selectedStickerId, setSelectedStickerId] = useState<string | null>(null);
   
   // Referencias
@@ -247,8 +238,16 @@ export function PhotoEditorPage() {
         ctx.drawImage(img, 0, 0);
         
         // Reset estado
-        setHistory([{ imageData: currentImage, width: img.width, height: img.height, drawPaths: [] }]);
+        const initialEntry: HistoryEntry = { imageData: currentImage, width: img.width, height: img.height, drawPaths: [], textElements: [], stickers: [], fineAngle: 0 };
+        historyRef.current = [initialEntry];
+        historyIndexRef.current = 0;
+        textRef.current = [];
+        stickerRef.current = [];
+        drawPathsRef.current = [];
+        setHistory([initialEntry]);
         setHistoryIndex(0);
+        setSelectedTextId(null);
+        setSelectedStickerId(null);
         setCropRect({ x: 0, y: 0, width: img.width, height: img.height });
         setIsCropping(false);
         setActiveFilter('none');
@@ -258,6 +257,9 @@ export function PhotoEditorPage() {
         setTextElements([]);
         setDrawPaths([]);
         setStickers([]);
+        // Hash limpio = estado recién reseteado (para no marcar «sin guardar» al abrir)
+        savedStateRef.current = JSON.stringify({ h: 0, a: cloneDefaultAdjustments(), f: 'none', fi: 100, t: [], d: [], s: [], fa: 0 });
+        lastLoadedPidRef.current = currentPhotoProject?.id ?? null;
         // Ajustar el zoom solo al cambiar de proyecto: este efecto también
         // corre tras cada guardado en el historial (rotar, dibujar, aplicar
         // ajustes...) y antes reajustaba la vista en cada edición.
@@ -290,17 +292,57 @@ export function PhotoEditorPage() {
     });
   }, []);
 
+  // --- Base e overlays ---
+  // Invariante: imageRef guarda SOLO la imagen base (sin filtros ni overlays).
+  // redrawCanvas compone filtros + dibujo + stickers + textos encima cada vez.
+  // Así undo/redo restauran base+overlays sin duplicar nada.
+  const sourceSize = (src: any) => ({
+    width: src?.naturalWidth || src?.width || 0,
+    height: src?.naturalHeight || src?.height || 0,
+  });
+  const sourceDataUrl = (src: any) => {
+    const { width, height } = sourceSize(src);
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = height;
+    c.getContext('2d')!.drawImage(src, 0, 0);
+    return { dataUrl: c.toDataURL('image/png'), width, height };
+  };
+  const overlaysFromRefs = (): OverlayState => ({
+    drawPaths: drawPathsRef.current,
+    textElements: textRef.current,
+    stickers: stickerRef.current,
+  });
+  const applyOverlays = (next: Partial<OverlayState>): OverlayState => {
+    const merged: OverlayState = {
+      drawPaths: next.drawPaths ?? drawPathsRef.current,
+      textElements: next.textElements ?? textRef.current,
+      stickers: next.stickers ?? stickerRef.current,
+    };
+    drawPathsRef.current = merged.drawPaths;
+    textRef.current = merged.textElements;
+    stickerRef.current = merged.stickers;
+    setDrawPaths(merged.drawPaths);
+    setTextElements(merged.textElements);
+    setStickers(merged.stickers);
+    return merged;
+  };
+
   // Redibujar canvas con todos los efectos
-  const redrawCanvas = useCallback(() => {
+  const redrawCanvas = useCallback((ov?: Partial<OverlayState> & { fineAngle?: number; currentPath?: {x: number, y: number}[] }) => {
     if (!canvasRef.current || !imageRef.current) return;
     
     const canvas = canvasRef.current;
     const ctx = canvas.getContext('2d')!;
     const img = imageRef.current;
-    
+    const paths = ov?.drawPaths ?? drawPaths;
+    const texts = ov?.textElements ?? textElements;
+    const stickersAll = ov?.stickers ?? stickers;
+    const livePath = ov?.currentPath ?? currentPath;
+
     // Rotación fina: se aplica solo al dibujar; la imagen base no se toca
-    // hasta que una operación hornea el canvas (rotar 90°, recortar, undo...)
-    const fineRad = (fineAngle * Math.PI) / 180;
+    // hasta que una operación hornea la base (rotar 90°, recortar...)
+    const fineRad = ((ov?.fineAngle ?? fineAngle) * Math.PI) / 180;
     if (fineRad !== 0) {
       const cos = Math.abs(Math.cos(fineRad));
       const sin = Math.abs(Math.sin(fineRad));
@@ -431,65 +473,68 @@ export function PhotoEditorPage() {
       ctx.putImageData(imageData, 0, 0);
     }
 
-    // Dibujar paths de dibujo
-    drawPaths.forEach(path => {
+    // Dibujo en capa intermedia de solo-tinta: el borrador limpia ahí dentro,
+    // nunca sobre la foto (antes dejaba un agujero transparente).
+    const ink = document.createElement('canvas');
+    ink.width = canvas.width;
+    ink.height = canvas.height;
+    const ictx = ink.getContext('2d')!;
+    const strokeOnInk = (path: DrawPath, erase: boolean) => {
       if (path.points.length < 2) return;
-      if (path.color === 'rgba(0,0,0,0)') {
-        ctx.globalCompositeOperation = 'destination-out';
-        ctx.strokeStyle = '#000';
-      } else {
-        ctx.strokeStyle = path.color;
+      ictx.save();
+      ictx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+      ictx.strokeStyle = erase ? '#000' : path.color;
+      ictx.globalAlpha = path.opacity;
+      ictx.lineWidth = path.size;
+      ictx.lineCap = 'round';
+      ictx.lineJoin = 'round';
+      if (!erase) {
+        if (path.style === 'marker') { ictx.lineWidth = path.size * 2.4; ictx.globalAlpha = path.opacity * 0.55; }
+        else if (path.style === 'neon') { ictx.lineWidth = path.size * 0.7; ictx.shadowColor = path.color; ictx.shadowBlur = path.size * 2.2; }
       }
-      ctx.globalAlpha = path.opacity;
-      ctx.lineWidth = path.size;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.filter = 'none';
-      if (path.color !== 'rgba(0,0,0,0)') {
-        if (path.style === 'marker') { ctx.lineWidth = path.size * 2.4; ctx.globalAlpha = path.opacity * 0.55; }
-        else if (path.style === 'neon') { ctx.lineWidth = path.size * 0.7; ctx.shadowColor = path.color; ctx.shadowBlur = path.size * 2.2; }
-      }
-      ctx.beginPath();
-      ctx.moveTo(path.points[0].x, path.points[0].y);
+      ictx.beginPath();
+      ictx.moveTo(path.points[0].x, path.points[0].y);
       for (let i = 1; i < path.points.length; i++) {
-        ctx.lineTo(path.points[i].x, path.points[i].y);
+        ictx.lineTo(path.points[i].x, path.points[i].y);
       }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.shadowBlur = 0;
-      ctx.globalCompositeOperation = 'source-over';
-    });
-    
-    // Dibujar path actual
-    if (currentPath.length >= 2) {
-      if (drawMode === 'eraser') {
-        ctx.globalCompositeOperation = 'destination-out';
-        ctx.strokeStyle = '#000';
-      } else {
-        ctx.strokeStyle = drawColor;
-      }
-      ctx.globalAlpha = drawOpacity;
-      ctx.lineWidth = drawSize;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.filter = 'none';
-      if (drawMode === 'brush') {
-        if (brushStyle === 'marker') { ctx.lineWidth = drawSize * 2.4; ctx.globalAlpha = drawOpacity * 0.55; }
-        else if (brushStyle === 'neon') { ctx.lineWidth = drawSize * 0.7; ctx.shadowColor = drawColor; ctx.shadowBlur = drawSize * 2.2; }
-      }
-      ctx.beginPath();
-      ctx.moveTo(currentPath[0].x, currentPath[0].y);
-      for (let i = 1; i < currentPath.length; i++) {
-        ctx.lineTo(currentPath[i].x, currentPath[i].y);
-      }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.shadowBlur = 0;
+      ictx.stroke();
+      ictx.restore();
+    };
+    // Los overlays viven en el espacio de la base: con rotación fina se giran
+    // igual que ella para que la vista previa coincida con el horneado final.
+    if (fineRad !== 0) {
+      ictx.translate(canvas.width / 2, canvas.height / 2);
+      ictx.rotate(fineRad);
+      ictx.translate(-canvas.width / 2, -canvas.height / 2);
     }
+    paths.forEach(path => strokeOnInk(path, path.color === 'rgba(0,0,0,0)'));
+    if (livePath.length >= 2) {
+      strokeOnInk(
+        {
+          id: 'current',
+          points: livePath,
+          color: drawMode === 'eraser' ? 'rgba(0,0,0,0)' : drawColor,
+          size: drawSize,
+          opacity: drawMode === 'eraser' ? 1 : drawOpacity,
+          style: drawMode === 'eraser' ? undefined : brushStyle,
+        },
+        drawMode === 'eraser'
+      );
+    }
+    ctx.filter = 'none';
+    ctx.drawImage(ink, 0, 0);
+
+    // Stickers y textos bajo la misma rotación fina que la base
+    ctx.save();
+    if (fineRad !== 0) {
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate(fineRad);
+      ctx.translate(-canvas.width / 2, -canvas.height / 2);
+    }
+    ctx.filter = 'none';
 
     // Dibujar stickers (imágenes cacheadas: decodificar una vez por sticker)
-    stickers.forEach(sticker => {
+    stickersAll.forEach(sticker => {
       let stickerImg = stickerImgCacheRef.current.get(sticker.id);
       if (!stickerImg) {
         stickerImg = document.createElement('img');
@@ -514,7 +559,7 @@ export function PhotoEditorPage() {
     });
     
     // Dibujar textos
-    textElements.forEach(textEl => {
+    texts.forEach(textEl => {
       ctx.save();
       ctx.translate(textEl.x, textEl.y);
       ctx.rotate(textEl.rotation * Math.PI / 180);
@@ -559,84 +604,166 @@ export function PhotoEditorPage() {
       }
       ctx.restore();
     });
-    
+    ctx.restore();
+
     // (El marco de recorte es solo UI DOM: CropOverlay. No se dibuja en el canvas para que nunca se hornee en exports/historial.)
 
-  }, [activeFilter, filterIntensity, adjustments, drawPaths, currentPath, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, isCropping, cropRect, canvasScale, fineAngle, showGrid]);
+  }, [activeFilter, filterIntensity, adjustments, drawPaths, currentPath, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, fineAngle]);
 
-  // Guardar en historial
-  const saveToHistory = useCallback(() => {
-    if (!canvasRef.current) return;
-    const dataUrl = canvasRef.current.toDataURL('image/png');
-    const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push({ imageData: dataUrl, width: canvasRef.current.width, height: canvasRef.current.height, drawPaths: drawPathsRef.current });
+  // Guardar en historial: entrada = imagen base + overlays completos.
+  // Se captura la base desde imageRef (no el canvas compuesto), así al
+  // restaurar no se duplica nada. Dedupe: si overlays+base no cambian, no-op.
+  const saveToHistory = useCallback((next?: Partial<OverlayState>, fineOverride?: number, force = false) => {
+    if (!canvasRef.current || !imageRef.current) return;
+    const merged: OverlayState = {
+      drawPaths: next?.drawPaths ?? drawPathsRef.current,
+      textElements: next?.textElements ?? textRef.current,
+      stickers: next?.stickers ?? stickerRef.current,
+    };
+    const fine = fineOverride ?? fineAngle;
+    const idx = historyIndexRef.current;
+    const top = historyRef.current[idx];
+    const dims = sourceSize(imageRef.current);
+    // Pre-dedupe barato (sin codificar la base): overlays+dimensiones+rotación.
+    // Los cambios de base (rotar/voltear/recortar) pasan force=true y siempre cuentan.
+    if (!force && top && top.fineAngle === fine && top.width === dims.width && top.height === dims.height
+      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([merged.drawPaths, merged.textElements, merged.stickers])) {
+      return;
+    }
+    const snap = sourceDataUrl(imageRef.current);
+    const entry: HistoryEntry = {
+      imageData: snap.dataUrl, width: snap.width, height: snap.height,
+      drawPaths: merged.drawPaths, textElements: merged.textElements, stickers: merged.stickers,
+      fineAngle: fine,
+    };
+    if (!force && top && top.imageData === entry.imageData && top.fineAngle === entry.fineAngle && top.width === entry.width && top.height === entry.height
+      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([entry.drawPaths, entry.textElements, entry.stickers])) {
+      return;
+    }
+    const newHistory = historyRef.current.slice(0, idx + 1);
+    newHistory.push(entry);
     if (newHistory.length > 20) newHistory.shift();
+    historyRef.current = newHistory;
+    historyIndexRef.current = newHistory.length - 1;
     setHistory(newHistory);
     setHistoryIndex(newHistory.length - 1);
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: true }));
-    
-    // También actualizar el store
+    // El store guarda el COMPUESTO (canvas ya redibujado): al salir y volver
+    // al editor, el proyecto se recarga desde ahí y se ve todo tal cual.
     if (currentPhotoProject) {
-      addPhotoHistory(currentPhotoProject.id, { imageData: dataUrl, width: canvasRef.current.width, height: canvasRef.current.height });
+      updatePhotoProject(currentPhotoProject.id, {
+        imageData: canvasRef.current.toDataURL('image/png'),
+        width: canvasRef.current.width,
+        height: canvasRef.current.height,
+      });
     }
-  }, [history, historyIndex, currentPhotoProject, addPhotoHistory]);
+  }, [currentPhotoProject, updatePhotoProject, fineAngle]);
 
-  // Deshacer/Rehacer
+  // Cambio en vivo (sliders/inputs): actualiza refs+estado y redibuja, sin historial.
+  const updateOverlaysLive = (next: Partial<OverlayState>) => {
+    const merged = applyOverlays(next);
+    redrawCanvas({ ...merged, fineAngle });
+    return merged;
+  };
+
+  // Cambio que SÍ entra en el historial: primero redibuja con el estado nuevo
+  // pasándoselo explícito (sin esperar al state de React) y luego captura.
+  const commitOverlays = (next: Partial<OverlayState>, fineOverride?: number, force = false) => {
+    const merged = applyOverlays(next);
+    const fine = fineOverride ?? fineAngle;
+    redrawCanvas({ ...merged, fineAngle: fine, currentPath: [] });
+    saveToHistory(merged, fine, force);
+    return merged;
+  };
+
+  const deleteTextById = (id: string) => {
+    commitOverlays({ textElements: textRef.current.filter(t => t.id !== id) });
+    setSelectedTextId(cur => (cur === id ? null : cur));
+  };
+  const deleteStickerById = (id: string) => {
+    commitOverlays({ stickers: stickerRef.current.filter(s => s.id !== id) });
+    stickerImgCacheRef.current.delete(id);
+    setSelectedStickerId(cur => (cur === id ? null : cur));
+  };
+
+  // Deshacer/Rehacer: restauran base + textos + stickers + dibujo + rotación fina
+  const restoreEntry = useCallback((entry: HistoryEntry) => {
+    const img = document.createElement('img');
+    img.onload = () => {
+      if (!canvasRef.current) return;
+      imageRef.current = img as any;
+      drawPathsRef.current = entry.drawPaths ?? [];
+      textRef.current = entry.textElements ?? [];
+      stickerRef.current = entry.stickers ?? [];
+      setDrawPaths(entry.drawPaths ?? []);
+      setTextElements(entry.textElements ?? []);
+      setStickers(entry.stickers ?? []);
+      setFineAngle(entry.fineAngle ?? 0);
+      setSelectedTextId(cur => (cur && (entry.textElements ?? []).some(t => t.id === cur) ? cur : null));
+      setSelectedStickerId(cur => (cur && (entry.stickers ?? []).some(s => s.id === cur) ? cur : null));
+      redrawCanvas({
+        drawPaths: entry.drawPaths ?? [],
+        textElements: entry.textElements ?? [],
+        stickers: entry.stickers ?? [],
+        fineAngle: entry.fineAngle ?? 0,
+        currentPath: [],
+      });
+      // Sincronizar el store con el estado restaurado (imagen y dimensiones)
+      if (currentPhotoProject) {
+        updatePhotoProject(currentPhotoProject.id, {
+          imageData: canvasRef.current.toDataURL('image/png'),
+          width: canvasRef.current.width,
+          height: canvasRef.current.height,
+        });
+      }
+    };
+    img.onerror = () => console.error('restoreEntry: no se pudo cargar la imagen del historial');
+    img.src = entry.imageData;
+  }, [redrawCanvas, currentPhotoProject, updatePhotoProject]);
+
   const undo = useCallback(() => {
-    if (historyIndex > 0) {
-      const newIndex = historyIndex - 1;
-      setHistoryIndex(newIndex);
-      const state = history[newIndex];
-      const img = document.createElement('img');
-      img.onload = () => {
-        if (canvasRef.current) {
-          const ctx = canvasRef.current.getContext('2d')!;
-          canvasRef.current.width = state.width;
-          canvasRef.current.height = state.height;
-          ctx.drawImage(img, 0, 0);
-          imageRef.current = img;
-          setFineAngle(0);
-          if (state.drawPaths) {
-            drawPathsRef.current = state.drawPaths;
-            setDrawPaths(state.drawPaths);
-          }
-          redrawCanvas();
-        }
-      };
-      img.src = state.imageData;
+    const idx = historyIndexRef.current;
+    if (idx > 0) {
+      const ni = idx - 1;
+      historyIndexRef.current = ni;
+      setHistoryIndex(ni);
+      restoreEntry(historyRef.current[ni]);
     }
-  }, [history, historyIndex, redrawCanvas]);
+  }, [restoreEntry]);
 
   const redo = useCallback(() => {
-    if (historyIndex < history.length - 1) {
-      const newIndex = historyIndex + 1;
-      setHistoryIndex(newIndex);
-      const state = history[newIndex];
-      const img = document.createElement('img');
-      img.onload = () => {
-        if (canvasRef.current) {
-          const ctx = canvasRef.current.getContext('2d')!;
-          canvasRef.current.width = state.width;
-          canvasRef.current.height = state.height;
-          ctx.drawImage(img, 0, 0);
-          imageRef.current = img;
-          setFineAngle(0);
-          if (state.drawPaths) {
-            drawPathsRef.current = state.drawPaths;
-            setDrawPaths(state.drawPaths);
-          }
-          redrawCanvas();
-        }
-      };
-      img.src = state.imageData;
+    const idx = historyIndexRef.current;
+    if (idx < historyRef.current.length - 1) {
+      const ni = idx + 1;
+      historyIndexRef.current = ni;
+      setHistoryIndex(ni);
+      restoreEntry(historyRef.current[ni]);
     }
-  }, [history, historyIndex, redrawCanvas]);
+  }, [restoreEntry]);
+
+  // Entrar en Recortar: rectángulo a la imagen entera actual y recorte activo.
+  const initCrop = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    setCropAspect('free');
+    setCropRect({ x: 0, y: 0, width: c.width, height: c.height });
+    setIsCropping(true);
+  };
+
+  const selectTool = (tool: typeof activeTool) => {
+    setActiveTool(tool);
+    if (tool === 'text') setSelectedStickerId(null);
+    if (tool === 'sticker') setSelectedTextId(null);
+    if (tool === 'crop') initCrop();
+    else if (isCropping) setIsCropping(false);
+  };
 
   // Event listeners globales
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const inField = !!target?.closest?.('input, textarea, select');
+      // Sliders y color no bloquean atajos (tras soltar un slider, Ctrl+Z/Supr deben seguir)
+      const inField = !!target?.closest?.('input:not([type="range"]):not([type="color"]), textarea, select');
       const code = eventCode(e);
       if ((e.ctrlKey || e.metaKey) && code === 'KeyO') { e.preventDefault(); fileInputRef.current?.click(); }
       if ((e.ctrlKey || e.metaKey) && code === 'KeyS') { e.preventDefault(); saveProject(); }
@@ -644,14 +771,14 @@ export function PhotoEditorPage() {
       if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const sc = useAppStore.getState().settings.shortcuts;
         const bound = (id: string) => getBoundCode(sc, id);
-        if (code === bound('photo.tool.select')) setActiveTool('select');
-        else if (code === bound('photo.tool.crop')) setActiveTool('crop');
-        else if (code === bound('photo.tool.rotate')) setActiveTool('rotate');
-        else if (code === bound('photo.tool.filter')) setActiveTool('filter');
-        else if (code === bound('photo.tool.adjust')) setActiveTool('adjust');
-        else if (code === bound('photo.tool.text')) setActiveTool('text');
-        else if (code === bound('photo.tool.draw')) setActiveTool('draw');
-        else if (code === bound('photo.tool.sticker')) setActiveTool('sticker');
+        if (code === bound('photo.tool.select')) selectTool('select');
+        else if (code === bound('photo.tool.crop')) selectTool('crop');
+        else if (code === bound('photo.tool.rotate')) selectTool('rotate');
+        else if (code === bound('photo.tool.filter')) selectTool('filter');
+        else if (code === bound('photo.tool.adjust')) selectTool('adjust');
+        else if (code === bound('photo.tool.text')) selectTool('text');
+        else if (code === bound('photo.tool.draw')) selectTool('draw');
+        else if (code === bound('photo.tool.sticker')) selectTool('sticker');
         else if (code === bound('photo.brush.smaller')) setDrawSize((s) => Math.max(1, s - 2));
         else if (code === bound('photo.brush.bigger')) setDrawSize((s) => Math.min(50, s + 2));
         else if (code === 'Space' && !e.repeat && !target?.closest?.('button')) { e.preventDefault(); setSpacePan(true); }
@@ -668,14 +795,10 @@ export function PhotoEditorPage() {
         e.preventDefault();
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedTextId) {
-          setTextElements(prev => prev.filter(t => t.id !== selectedTextId));
-          setSelectedTextId(null);
-        }
-        if (selectedStickerId) {
-          setStickers(prev => prev.filter(s => s.id !== selectedStickerId));
-          setSelectedStickerId(null);
-        }
+        // Solo el elemento de la herramienta activa (nada de borrar texto+sticker a la vez)
+        if (activeTool === 'text' && selectedTextId) deleteTextById(selectedTextId);
+        else if (activeTool === 'sticker' && selectedStickerId) deleteStickerById(selectedStickerId);
+        e.preventDefault();
       }
     };
     
@@ -720,7 +843,7 @@ export function PhotoEditorPage() {
       window.removeEventListener('photo:undo', handleUndo as EventListener);
       window.removeEventListener('photo:redo', handleRedo as EventListener);
     };
-  }, [undo, redo, fitCanvasToWrapper, selectedTextId, selectedStickerId, redrawCanvas]);
+  }, [undo, redo, fitCanvasToWrapper, selectedTextId, selectedStickerId, redrawCanvas, activeTool]);
 
   // Redibujar cuando cambian las propiedades (throttle a un frame por rAF:
   // arrastrar un slider dispara muchos cambios en el mismo frame)
@@ -748,8 +871,9 @@ export function PhotoEditorPage() {
     const pid = currentPhotoProject?.id;
     if (!pid) return;
     if (lastLoadedPidRef.current !== pid) {
+      // El hash limpio lo fija el efecto de carga al resetear el proyecto;
+      // aquí no se toca (con el estado viejo marcaba «sin guardar» al abrir otro)
       lastLoadedPidRef.current = pid;
-      savedStateRef.current = photoStateHash();
       return;
     }
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: photoStateHash() !== savedStateRef.current }));
@@ -770,171 +894,154 @@ export function PhotoEditorPage() {
   }, [currentPhotoProject]);
 
   // Handlers de herramientas
+  // --- Transformación de overlays (rotar/voltear/recortar transforman base y overlays igual) ---
+  type Pt = { x: number; y: number };
+  const mapOverlays = (ov: OverlayState, fn: (p: Pt) => Pt, rot: (r: number) => number, mirrorStickers = false): OverlayState => ({
+    drawPaths: ov.drawPaths.map(path => ({ ...path, points: path.points.map(pt => fn(pt)) })),
+    textElements: ov.textElements.map(t => { const q = fn({ x: t.x, y: t.y }); return { ...t, x: q.x, y: q.y, rotation: rot(t.rotation) }; }),
+    stickers: ov.stickers.map(s => {
+      const cx = s.x + (s.width * s.scale) / 2;
+      const cy = s.y + (s.height * s.scale) / 2;
+      const q = fn({ x: cx, y: cy });
+      return { ...s, x: q.x - (s.width * s.scale) / 2, y: q.y - (s.height * s.scale) / 2, rotation: rot(s.rotation), flipH: mirrorStickers ? !s.flipH : s.flipH };
+    }),
+  });
+
+  // Hornea la rotación fina solo en la base; los overlays se transforman igual.
+  const bakeFineBase = () => {
+    const src: any = imageRef.current;
+    if (!src) return null;
+    const { width: sw, height: sh } = sourceSize(src);
+    const ov = overlaysFromRefs();
+    if (!fineAngle) return { source: src, width: sw, height: sh, overlays: ov };
+    const rad = (fineAngle * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const nw = Math.round(sw * cos + sh * sin);
+    const nh = Math.round(sw * sin + sh * cos);
+    const out = document.createElement('canvas');
+    out.width = nw;
+    out.height = nh;
+    const octx = out.getContext('2d')!;
+    octx.translate(nw / 2, nh / 2);
+    octx.rotate(rad);
+    octx.drawImage(src, -sw / 2, -sh / 2);
+    // Los overlays viven en el espacio de la base: al hornear se giran igual.
+    const cr = Math.cos(rad);
+    const sr = Math.sin(rad);
+    const fn = (p: Pt): Pt => {
+      const dx = p.x - sw / 2;
+      const dy = p.y - sh / 2;
+      return { x: nw / 2 + dx * cr - dy * sr, y: nh / 2 + dx * sr + dy * cr };
+    };
+    return { source: out as any, width: nw, height: nh, overlays: mapOverlays(ov, fn, r => r + fineAngle) };
+  };
+
   const handleRotate = (direction: 'left' | 'right') => {
     if (!canvasRef.current || !imageRef.current) return;
-    setFineAngle(0); // el canvas ya incluye la rotación fina: no reaplicarla
+    const baked = bakeFineBase();
+    if (!baked) return;
+    const W = baked.width;
+    const H = baked.height;
 
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d')!;
-    // Hornear el canvas actual completo (ajustes, textos, dibujo, stickers),
-    // no solo la imagen base
-    const src = document.createElement('canvas');
-    src.width = canvas.width;
-    src.height = canvas.height;
-    src.getContext('2d')!.drawImage(canvas, 0, 0);
+    const out = document.createElement('canvas');
+    out.width = H;
+    out.height = W;
+    const octx = out.getContext('2d')!;
+    octx.translate(H / 2, W / 2);
+    octx.rotate(direction === 'left' ? -Math.PI / 2 : Math.PI / 2);
+    octx.drawImage(baked.source, -W / 2, -H / 2);
 
-    const newWidth = canvas.height;
-    const newHeight = canvas.width;
+    const fn = (p: Pt): Pt => (direction === 'left' ? { x: p.y, y: W - p.x } : { x: H - p.y, y: p.x });
+    const next = mapOverlays(baked.overlays, fn, r => r + (direction === 'left' ? -90 : 90));
 
-    canvas.width = newWidth;
-    canvas.height = newHeight;
-
-    ctx.translate(newWidth / 2, newHeight / 2);
-    ctx.rotate(direction === 'left' ? -Math.PI / 2 : Math.PI / 2);
-    ctx.drawImage(src, -src.height / 2, -src.width / 2);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-    imageRef.current = canvas;
+    imageRef.current = out as any;
+    setFineAngle(0);
     // Sin fitCanvasToWrapper: el zoom se mantiene donde el usuario lo tenga
-    saveToHistory();
+    commitOverlays(next, 0, true);
   };
 
   const handleFlip = (direction: 'horizontal' | 'vertical') => {
     if (!canvasRef.current || !imageRef.current) return;
-    setFineAngle(0); // el canvas ya incluye la rotación fina: no reaplicarla
+    const baked = bakeFineBase();
+    if (!baked) return;
+    const W = baked.width;
+    const H = baked.height;
 
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d')!;
-    // Hornear el canvas actual completo, no solo la imagen base
-    const src = document.createElement('canvas');
-    src.width = canvas.width;
-    src.height = canvas.height;
-    src.getContext('2d')!.drawImage(canvas, 0, 0);
+    const out = document.createElement('canvas');
+    out.width = W;
+    out.height = H;
+    const octx = out.getContext('2d')!;
+    octx.translate(W / 2, H / 2);
+    octx.scale(direction === 'horizontal' ? -1 : 1, direction === 'vertical' ? -1 : 1);
+    octx.drawImage(baked.source, -W / 2, -H / 2);
 
-    ctx.save();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (direction === 'horizontal') {
-      ctx.scale(-1, 1);
-      ctx.drawImage(src, -canvas.width, 0);
-    } else {
-      ctx.scale(1, -1);
-      ctx.drawImage(src, 0, -canvas.height);
-    }
-    ctx.restore();
+    const fn = (p: Pt): Pt => (direction === 'horizontal' ? { x: W - p.x, y: p.y } : { x: p.x, y: H - p.y });
+    const next = mapOverlays(baked.overlays, fn, r => -r, true);
 
-    imageRef.current = canvas;
-    // Sin reajustar el zoom (saveToHistory no lo toca; fitCanvasToWrapper sí)
-    saveToHistory();
+    imageRef.current = out as any;
+    setFineAngle(0);
+    commitOverlays(next, 0, true);
   };
 
   const applyCrop = () => {
-    if (!canvasRef.current || !isCropping) return;
-    setFineAngle(0); // el recorte hornea el canvas tal cual: no reaplicar rotación
-    
     const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d')!;
-    
-    const croppedCanvas = document.createElement('canvas');
-    croppedCanvas.width = cropRect.width;
-    croppedCanvas.height = cropRect.height;
-    const croppedCtx = croppedCanvas.getContext('2d')!;
-    
-    croppedCtx.drawImage(
-      canvas,
-      cropRect.x, cropRect.y, cropRect.width, cropRect.height,
-      0, 0, cropRect.width, cropRect.height
-    );
-    
-    canvas.width = cropRect.width;
-    canvas.height = cropRect.height;
-    ctx.drawImage(croppedCanvas, 0, 0);
-    
-    imageRef.current = canvas;
+    if (!canvas || !isCropping || !imageRef.current) return;
+
+    // Rect entero y dentro de la imagen sí o sí
+    const W = canvas.width;
+    const H = canvas.height;
+    const rx = Math.max(0, Math.min(W - 1, Math.round(cropRect.x)));
+    const ry = Math.max(0, Math.min(H - 1, Math.round(cropRect.y)));
+    const rw = Math.max(1, Math.min(W - rx, Math.round(cropRect.width)));
+    const rh = Math.max(1, Math.min(H - ry, Math.round(cropRect.height)));
+    if (rw < 1 || rh < 1) return;
+
+    // La rotación fina se hornea en la base (y en los overlays) antes de recortar
+    const baked = bakeFineBase();
+    if (!baked) return;
+
+    const out = document.createElement('canvas');
+    out.width = rw;
+    out.height = rh;
+    out.getContext('2d')!.drawImage(baked.source, rx, ry, rw, rh, 0, 0, rw, rh);
+
+    const next = mapOverlays(baked.overlays, p => ({ x: p.x - rx, y: p.y - ry }), r => r);
+
+    imageRef.current = out as any;
+    setFineAngle(0);
     setIsCropping(false);
+    setCropRect({ x: 0, y: 0, width: rw, height: rh });
+    commitOverlays(next, 0, true);
     fitCanvasToWrapper();
-    saveToHistory();
+  };
+
+  const cancelCrop = () => {
+    const c = canvasRef.current;
+    setIsCropping(false);
+    if (c) setCropRect({ x: 0, y: 0, width: c.width, height: c.height });
   };
 
   const handleCropAspectChange = (aspect: typeof cropAspect) => {
     setCropAspect(aspect);
-    if (!canvasRef.current || !imageRef.current) return;
-    
-    const img = imageRef.current;
-    let newRect = { ...cropRect };
-    
-    switch (aspect) {
-      case '1:1':
-        const size = Math.min(img.width, img.height);
-        newRect = {
-          x: (img.width - size) / 2,
-          y: (img.height - size) / 2,
-          width: size,
-          height: size,
-        };
-        break;
-      case '4:5':
-        const h45 = img.height;
-        const w45 = h45 * 4 / 5;
-        if (w45 <= img.width) {
-          newRect = { x: (img.width - w45) / 2, y: 0, width: w45, height: h45 };
-        } else {
-          const newW = img.width;
-          const newH = newW * 5 / 4;
-          newRect = { x: 0, y: (img.height - newH) / 2, width: newW, height: newH };
-        }
-        break;
-      case '3:2': {
-        const h32 = img.height;
-        const w32 = (h32 * 3) / 2;
-        if (w32 <= img.width) {
-          newRect = { x: (img.width - w32) / 2, y: 0, width: w32, height: h32 };
-        } else {
-          const newW = img.width;
-          const newH = (newW * 2) / 3;
-          newRect = { x: 0, y: (img.height - newH) / 2, width: newW, height: newH };
-        }
-        break;
-      }
-      case '2:3': {
-        const w23 = img.width;
-        const h23 = (w23 * 3) / 2;
-        if (h23 <= img.height) {
-          newRect = { x: 0, y: (img.height - h23) / 2, width: w23, height: h23 };
-        } else {
-          const newH = img.height;
-          const newW = (newH * 2) / 3;
-          newRect = { x: (img.width - newW) / 2, y: 0, width: newW, height: newH };
-        }
-        break;
-      }
-      case '16:9':
-        const w169 = img.width;
-        const h169 = w169 * 9 / 16;
-        if (h169 <= img.height) {
-          newRect = { x: 0, y: (img.height - h169) / 2, width: w169, height: h169 };
-        } else {
-          const newH = img.height;
-          const newW = newH * 16 / 9;
-          newRect = { x: (img.width - newW) / 2, y: 0, width: newW, height: newH };
-        }
-        break;
-      case '9:16':
-        const h916 = img.height;
-        const w916 = h916 * 9 / 16;
-        if (w916 <= img.width) {
-          newRect = { x: (img.width - w916) / 2, y: 0, width: w916, height: h916 };
-        } else {
-          const newW = img.width;
-          const newH = newW * 16 / 9;
-          newRect = { x: 0, y: (img.height - newH) / 2, width: newW, height: newH };
-        }
-        break;
-      case 'free':
-      default:
-        newRect = { x: 0, y: 0, width: img.width, height: img.height };
-    }
-    
-    setCropRect(newRect);
+    const c = canvasRef.current;
+    if (!c) return;
+    const W = c.width;
+    const H = c.height;
+    const centered = (w: number, h: number) => ({
+      x: Math.max(0, Math.round((W - w) / 2)),
+      y: Math.max(0, Math.round((H - h) / 2)),
+      width: Math.max(1, Math.round(w)),
+      height: Math.max(1, Math.round(h)),
+    });
+    const fitAspect = (ratio: number) => {
+      let w = W;
+      let h = W / ratio;
+      if (h > H) { h = H; w = H * ratio; }
+      return centered(w, h);
+    };
+    const ratios: Record<string, number> = { '1:1': 1, '4:5': 4 / 5, '3:2': 3 / 2, '2:3': 2 / 3, '16:9': 16 / 9, '9:16': 9 / 16 };
+    setCropRect(aspect === 'free' ? { x: 0, y: 0, width: W, height: H } : fitAspect(ratios[aspect]));
     setIsCropping(true);
   };
 
@@ -1073,10 +1180,58 @@ export function PhotoEditorPage() {
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
     
-    return {
-      x: (clientX - rect.left - canvasOffset.x) / canvasScale,
-      y: (clientY - rect.top - canvasOffset.y) / canvasScale,
-    };
+    let x = (clientX - rect.left - canvasOffset.x) / canvasScale;
+    let y = (clientY - rect.top - canvasOffset.y) / canvasScale;
+    // El click llega en el marco visible (con rotación fina); los overlays se
+    // guardan en el espacio de la base: deshacer la rotación alrededor del centro.
+    if (fineAngle) {
+      const rad = (fineAngle * Math.PI) / 180;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const dx = x - cx;
+      const dy = y - cy;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      x = cx + dx * cos + dy * sin;
+      y = cy - dx * sin + dy * cos;
+    }
+    return { x, y };
+  };
+
+  // Selección por click en el lienzo: último dibujado encima (texto > sticker)
+  const hitTest = (pt: { x: number; y: number }): { type: 'text'; id: string } | { type: 'sticker'; id: string } | null => {
+    const mctx = canvasRef.current?.getContext('2d');
+    for (let i = textRef.current.length - 1; i >= 0; i--) {
+      const t = textRef.current[i];
+      const dx = pt.x - t.x;
+      const dy = pt.y - t.y;
+      const rad = -(t.rotation * Math.PI) / 180;
+      const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
+      const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
+      let w = t.text.length * t.fontSize * 0.6;
+      if (mctx) {
+        mctx.font = `${t.italic ? 'italic ' : ''}${t.bold ? 'bold ' : ''}${t.fontSize}px ${t.fontFamily}`;
+        w = mctx.measureText(t.text).width;
+      }
+      const x0 = t.align === 'center' ? -w / 2 : t.align === 'right' ? -w : 0;
+      if (lx >= x0 - 4 && lx <= x0 + w + 4 && ly >= -t.fontSize - 4 && ly <= t.fontSize * 0.35 + 4) {
+        return { type: 'text', id: t.id };
+      }
+    }
+    for (let i = stickerRef.current.length - 1; i >= 0; i--) {
+      const s = stickerRef.current[i];
+      const cx = s.x + (s.width * s.scale) / 2;
+      const cy = s.y + (s.height * s.scale) / 2;
+      const dx = pt.x - cx;
+      const dy = pt.y - cy;
+      const rad = -(s.rotation * Math.PI) / 180;
+      const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
+      const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
+      if (Math.abs(lx) <= (s.width * s.scale) / 2 + 4 && Math.abs(ly) <= (s.height * s.scale) / 2 + 4) {
+        return { type: 'sticker', id: s.id };
+      }
+    }
+    return null;
   };
 
   const handlePointerDown = (e: React.PointerEvent) => {
@@ -1113,7 +1268,22 @@ export function PhotoEditorPage() {
       }
       return;
     }
-    if (activeTool !== 'draw') return;
+    if (activeTool !== 'draw') {
+      // Click en un texto/sticker del lienzo = seleccionarlo (para editarlo/borrarlo)
+      if ((activeTool === 'text' || activeTool === 'sticker' || activeTool === 'select') && !isAddingText) {
+        const hit = hitTest(getCanvasCoords(e));
+        if (hit?.type === 'text') {
+          setSelectedTextId(hit.id);
+          setSelectedStickerId(null);
+          if (activeTool !== 'text') setActiveTool('text');
+        } else if (hit?.type === 'sticker') {
+          setSelectedStickerId(hit.id);
+          setSelectedTextId(null);
+          if (activeTool !== 'sticker') setActiveTool('sticker');
+        }
+      }
+      return;
+    }
     const coords = getCanvasCoords(e);
     setCurrentPath([coords]);
     setIsDrawing(true);
@@ -1130,11 +1300,9 @@ export function PhotoEditorPage() {
     if (!isDrawing || activeTool !== 'draw') return;
     if (currentPath.length >= 2) {
       const newPath: DrawPath = drawMode === 'eraser'
-        ? { id: `path-${Date.now()}`, points: currentPath, color: 'rgba(0,0,0,0)', size: drawSize, opacity: 1 }
-        : { id: `path-${Date.now()}`, points: currentPath, color: drawColor, style: brushStyle, size: drawSize, opacity: drawOpacity };
-      drawPathsRef.current = [...drawPathsRef.current, newPath];
-      setDrawPaths(drawPathsRef.current);
-      saveToHistory();
+        ? { id: nextId('path'), points: currentPath, color: 'rgba(0,0,0,0)', size: drawSize, opacity: 1 }
+        : { id: nextId('path'), points: currentPath, color: drawColor, style: brushStyle, size: drawSize, opacity: drawOpacity };
+      commitOverlays({ drawPaths: [...drawPathsRef.current, newPath] });
     }
     setCurrentPath([]);
     setIsDrawing(false);
@@ -1144,18 +1312,24 @@ export function PhotoEditorPage() {
   const handleCanvasClick = (e: React.MouseEvent) => {
     if (isAddingText) {
       const coords = getCanvasCoords(e);
-      const newText = {
-        id: `text-${Date.now()}`,
+      const hit = hitTest(coords);
+      if (hit?.type === 'text') {
+        setSelectedTextId(hit.id);
+        setIsAddingText(false);
+        return;
+      }
+      const newText: TextItem = {
+        id: nextId('text'),
         text: 'Texto',
         x: coords.x,
         y: coords.y,
         fontSize: 48,
         fontFamily: FONTS[0],
         color: '#ffffff',
-        align: 'center' as const,
+        align: 'center',
         rotation: 0,
       };
-      setTextElements(prev => [...prev, newText]);
+      commitOverlays({ textElements: [...textRef.current, newText] });
       setSelectedTextId(newText.id);
       setIsAddingText(false);
     }
@@ -1168,23 +1342,28 @@ export function PhotoEditorPage() {
 
   // Handlers de stickers
   const addSticker = async (file: File) => {
-    const base64 = await fileToBase64(file);
-    const img = await loadImage(base64);
-    
-    const newSticker = {
-      id: `sticker-${Date.now()}`,
-      imageData: base64,
-      x: canvasRef.current?.width / 2 || 400,
-      y: canvasRef.current?.height / 2 || 300,
-      width: img.width,
-      height: img.height,
-      rotation: 0,
-      scale: 1,
-    };
-    
-    setStickers(prev => [...prev, newSticker]);
-    setSelectedStickerId(newSticker.id);
-    saveToHistory();
+    try {
+      const base64 = await fileToBase64(file);
+      const img = await loadImage(base64);
+      const cw = canvasRef.current?.width || 800;
+      const ch = canvasRef.current?.height || 600;
+      // Centrado y escalado para que quepa en la mitad del lienzo como máximo
+      const scale = Math.min(1, (cw * 0.5) / img.width, (ch * 0.5) / img.height);
+      const newSticker: StickerItem = {
+        id: nextId('sticker'),
+        imageData: base64,
+        x: cw / 2 - (img.width * scale) / 2,
+        y: ch / 2 - (img.height * scale) / 2,
+        width: img.width,
+        height: img.height,
+        rotation: 0,
+        scale,
+      };
+      commitOverlays({ stickers: [...stickerRef.current, newSticker] });
+      setSelectedStickerId(newSticker.id);
+    } catch (err) {
+      showToast({ type: 'error', title: 'No se pudo agregar el sticker', message: String(err) });
+    }
   };
 
   const handleStickerFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1217,7 +1396,7 @@ export function PhotoEditorPage() {
       x.stroke();
     }
     const newSticker = {
-      id: `shape-${Date.now()}`,
+      id: nextId('shape'),
       imageData: c.toDataURL('image/png'),
       x: (canvasRef.current?.width || 800) / 2 - 120,
       y: (canvasRef.current?.height || 600) / 2 - 120,
@@ -1227,9 +1406,8 @@ export function PhotoEditorPage() {
       scale: 1,
       opacity: 1,
     };
-    setStickers((prev) => [...prev, newSticker]);
+    commitOverlays({ stickers: [...stickerRef.current, newSticker] });
     setSelectedStickerId(newSticker.id);
-    requestAnimationFrame(() => saveToHistory());
   };
 
   if (!currentPhotoProject) {
@@ -1349,7 +1527,7 @@ export function PhotoEditorPage() {
           ].map((tool) => (
             <button
               key={tool.id}
-              onClick={() => setActiveTool(tool.id as any)}
+              onClick={() => selectTool(tool.id as typeof activeTool)}
               aria-label={tool.label}
               aria-pressed={activeTool === tool.id}
               title={`${tool.label} (${tool.shortcut})`}
@@ -1397,6 +1575,7 @@ export function PhotoEditorPage() {
             <CropOverlay
               cropRect={cropRect}
               canvasScale={canvasScale}
+              bounds={{ width: canvasRef.current?.width || 0, height: canvasRef.current?.height || 0 }}
               onChange={setCropRect}
               showGrid={showGrid}
               aspectRatio={cropAspect === 'free' ? null :
@@ -1446,15 +1625,21 @@ export function PhotoEditorPage() {
                   <input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} className="h-4 w-4 accent-primary-500" />
                   Rejilla de tercios
                 </label>
-                {isCropping && (
-                  <motion.button
-                    whileTap={{ scale: 0.98 }}
-                    onClick={applyCrop}
-                    className="w-full btn-primary"
-                  >
-                    Aplicar recorte
-                  </motion.button>
-                )}
+                <motion.button
+                  whileTap={{ scale: 0.98 }}
+                  onClick={applyCrop}
+                  disabled={!isCropping}
+                  className="w-full btn-primary"
+                >
+                  Aplicar recorte
+                </motion.button>
+                <button
+                  onClick={cancelCrop}
+                  disabled={!isCropping}
+                  className="w-full btn-secondary"
+                >
+                  Cancelar recorte
+                </button>
               </motion.div>
             )}
 
@@ -1707,7 +1892,25 @@ export function PhotoEditorPage() {
                   <Plus className="w-4 h-4" />
                   {t('photoEditor.text.add')}
                 </button>
-                
+
+                {textElements.length > 0 && (
+                  <div className="border-t border-gray-200 pt-3 dark:border-dark-border">
+                    <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-2">Textos actuales</h4>
+                    <div className="space-y-1">
+                      {textElements.map(tx => (
+                        <button
+                          key={tx.id}
+                          onClick={() => setSelectedTextId(tx.id)}
+                          aria-pressed={tx.id === selectedTextId}
+                          className={`flex w-full items-center rounded-lg border px-2.5 py-1.5 text-left text-sm ${tx.id === selectedTextId ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/30' : 'border-gray-200 hover:bg-gray-100 dark:border-dark-border dark:hover:bg-dark-hover'}`}
+                        >
+                          <span className="min-w-0 truncate">{tx.text || '(sin texto)'}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {selectedTextId && (
                   <div className="space-y-3 border-t border-gray-200 dark:border-dark-border pt-4">
                     <h4 className="font-medium text-gray-900 dark:text-gray-100">Editar texto</h4>
@@ -1716,7 +1919,8 @@ export function PhotoEditorPage() {
                       <input
                         type="text"
                         value={textElements.find(t => t.id === selectedTextId)?.text || ''}
-                        onChange={(e) => setTextElements(prev => prev.map(t => t.id === selectedTextId ? { ...t, text: e.target.value } : t))}
+                        onChange={(e) => updateOverlaysLive({ textElements: textRef.current.map(t => t.id === selectedTextId ? { ...t, text: e.target.value } : t) })}
+                        onBlur={() => commitOverlays({ textElements: textRef.current })}
                         className="input"
                         placeholder={t('photoEditor.text.placeholder')}
                       />
@@ -1726,7 +1930,7 @@ export function PhotoEditorPage() {
                         <label className="label">{t('photoEditor.text.font')}</label>
                         <select
                           value={textElements.find(t => t.id === selectedTextId)?.fontFamily || FONTS[0]}
-                          onChange={(e) => setTextElements(prev => prev.map(t => t.id === selectedTextId ? { ...t, fontFamily: e.target.value } : t))}
+                          onChange={(e) => commitOverlays({ textElements: textRef.current.map(t => t.id === selectedTextId ? { ...t, fontFamily: e.target.value } : t) })}
                           className="input"
                         >
                           {FONTS.map(font => (
@@ -1741,7 +1945,8 @@ export function PhotoEditorPage() {
                         <input
                           type="number"
                           value={textElements.find(t => t.id === selectedTextId)?.fontSize || 48}
-                          onChange={(e) => setTextElements(prev => prev.map(t => t.id === selectedTextId ? { ...t, fontSize: parseInt(e.target.value) } : t))}
+                          onChange={(e) => updateOverlaysLive({ textElements: textRef.current.map(t => t.id === selectedTextId ? { ...t, fontSize: parseInt(e.target.value) || 48 } : t) })}
+                          onBlur={() => commitOverlays({ textElements: textRef.current })}
                           min={8}
                           max={200}
                           className="input"
@@ -1753,7 +1958,8 @@ export function PhotoEditorPage() {
                       <input
                         type="color"
                         value={textElements.find(t => t.id === selectedTextId)?.color || '#ffffff'}
-                        onChange={(e) => setTextElements(prev => prev.map(t => t.id === selectedTextId ? { ...t, color: e.target.value } : t))}
+                        onChange={(e) => updateOverlaysLive({ textElements: textRef.current.map(t => t.id === selectedTextId ? { ...t, color: e.target.value } : t) })}
+                        onBlur={() => commitOverlays({ textElements: textRef.current })}
                         className="w-full h-10 rounded-lg border border-gray-300 dark:border-dark-border cursor-pointer"
                       />
                     </div>
@@ -1768,9 +1974,9 @@ export function PhotoEditorPage() {
                         <button
                           key={field}
                           onClick={() =>
-                            setTextElements((prev) =>
-                              prev.map((tx) => (tx.id === selectedTextId ? { ...tx, [field]: !tx[field] } : tx))
-                            )
+                            commitOverlays({
+                              textElements: textRef.current.map((tx) => (tx.id === selectedTextId ? { ...tx, [field]: !tx[field] } : tx)),
+                            })
                           }
                           aria-pressed={!!textElements.find((tx) => tx.id === selectedTextId)?.[field]}
                           className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -1794,10 +2000,12 @@ export function PhotoEditorPage() {
                         step={1}
                         value={Math.round((textElements.find((tx) => tx.id === selectedTextId)?.opacity ?? 1) * 100)}
                         onChange={(e) =>
-                          setTextElements((prev) =>
-                            prev.map((tx) => (tx.id === selectedTextId ? { ...tx, opacity: parseInt(e.target.value) / 100 } : tx))
-                          )
+                          updateOverlaysLive({
+                            textElements: textRef.current.map((tx) => (tx.id === selectedTextId ? { ...tx, opacity: parseInt(e.target.value) / 100 } : tx)),
+                          })
                         }
+                        onMouseUp={() => commitOverlays({ textElements: textRef.current })}
+                        onBlur={() => commitOverlays({ textElements: textRef.current })}
                         className="slider"
                       />
                     </div>
@@ -1805,7 +2013,7 @@ export function PhotoEditorPage() {
                       {['left', 'center', 'right'].map(align => (
                         <button
                           key={align}
-                          onClick={() => setTextElements(prev => prev.map(t => t.id === selectedTextId ? { ...t, align: align as any } : t))}
+                          onClick={() => commitOverlays({ textElements: textRef.current.map(t => t.id === selectedTextId ? { ...t, align: align as any } : t) })}
                           className={`p-2 rounded ${textElements.find(t => t.id === selectedTextId)?.align === align ? 'bg-primary-100 dark:bg-primary-900/30 text-primary-600 dark:text-primary-400' : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-dark-hover'}`}
                         >
                           {align === 'left' && <span className="text-xs">◀</span>}
@@ -1814,6 +2022,12 @@ export function PhotoEditorPage() {
                         </button>
                       ))}
                     </div>
+                    <button
+                      onClick={() => deleteTextById(selectedTextId)}
+                      className="w-full btn-danger text-sm"
+                    >
+                      Eliminar texto
+                    </button>
                   </div>
                 )}
               </motion.div>
@@ -1933,7 +2147,8 @@ export function PhotoEditorPage() {
 
                 <div className="border-t border-gray-200 pt-3 dark:border-dark-border">
                   <h4 className="mb-2 font-medium text-gray-900 dark:text-gray-100">Formas</h4>
-                  <div className="flex items-center gap-2">
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="text-sm text-gray-600 dark:text-gray-300">Color</span>
                     <input
                       type="color"
                       value={shapeColor}
@@ -1941,9 +2156,11 @@ export function PhotoEditorPage() {
                       className="h-8 w-10 cursor-pointer rounded border-0 p-0"
                       aria-label="Color de la forma"
                     />
-                    <button onClick={() => addShape('rect')} className="btn-secondary flex-1 text-sm">Rectángulo</button>
-                    <button onClick={() => addShape('circle')} className="btn-secondary flex-1 text-sm">Círculo</button>
-                    <button onClick={() => addShape('line')} className="btn-secondary flex-1 text-sm">Línea</button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button onClick={() => addShape('rect')} className="btn-secondary min-w-0 px-1 text-xs">Rectángulo</button>
+                    <button onClick={() => addShape('circle')} className="btn-secondary min-w-0 px-1 text-xs">Círculo</button>
+                    <button onClick={() => addShape('line')} className="btn-secondary min-w-0 px-1 text-xs">Línea</button>
                   </div>
                 </div>
 
@@ -1961,34 +2178,41 @@ export function PhotoEditorPage() {
                         step={1}
                         value={Math.round((stickers.find((s) => s.id === selectedStickerId)?.opacity ?? 1) * 100)}
                         onChange={(e) =>
-                          setStickers((prev) =>
-                            prev.map((s) => (s.id === selectedStickerId ? { ...s, opacity: parseInt(e.target.value) / 100 } : s))
-                          )
+                          updateOverlaysLive({
+                            stickers: stickerRef.current.map((s) => (s.id === selectedStickerId ? { ...s, opacity: parseInt(e.target.value) / 100 } : s)),
+                          })
                         }
+                        onMouseUp={() => commitOverlays({ stickers: stickerRef.current })}
+                        onBlur={() => commitOverlays({ stickers: stickerRef.current })}
                         className="slider"
                       />
                     </div>
                     <div className="flex gap-2">
                       <button
-                        onClick={() => setStickers((prev) => prev.map((s) => (s.id === selectedStickerId ? { ...s, flipH: !s.flipH } : s)))}
+                        onClick={() => commitOverlays({ stickers: stickerRef.current.map((s) => (s.id === selectedStickerId ? { ...s, flipH: !s.flipH } : s)) })}
                         className="btn-secondary flex-1 text-sm"
                       >
                         Voltear
                       </button>
                       <button
                         onClick={() => {
-                          const src = stickers.find((s) => s.id === selectedStickerId);
+                          const src = stickerRef.current.find((s) => s.id === selectedStickerId);
                           if (!src) return;
-                          const copy = { ...src, id: `sticker-${Date.now()}`, x: src.x + 24, y: src.y + 24 };
-                          setStickers((prev) => [...prev, copy]);
+                          const copy = { ...src, id: nextId('sticker'), x: src.x + 24, y: src.y + 24 };
+                          commitOverlays({ stickers: [...stickerRef.current, copy] });
                           setSelectedStickerId(copy.id);
-                          requestAnimationFrame(() => saveToHistory());
                         }}
                         className="btn-secondary flex-1 text-sm"
                       >
                         Duplicar
                       </button>
                     </div>
+                    <button
+                      onClick={() => deleteStickerById(selectedStickerId)}
+                      className="w-full btn-danger text-sm"
+                    >
+                      Eliminar sticker
+                    </button>
                   </div>
                 )}
 
@@ -1997,17 +2221,27 @@ export function PhotoEditorPage() {
                     <h4 className="font-medium text-gray-900 dark:text-gray-100 mb-2">Stickers actuales</h4>
                     <div className="flex flex-wrap gap-2">
                       {stickers.map(sticker => (
-                        <button
-                          key={sticker.id}
-                          onClick={() => setSelectedStickerId(sticker.id)}
-                          className={`w-16 h-16 rounded-lg overflow-hidden relative border-2 ${
-                            selectedStickerId === sticker.id
-                              ? 'border-primary-500'
-                              : 'border-gray-200 dark:border-dark-border'
-                          }`}
-                        >
-                          <img src={sticker.imageData} alt="" className="w-full h-full object-cover" />
-                        </button>
+                        <div key={sticker.id} className="relative h-16 w-16">
+                          <button
+                            onClick={() => setSelectedStickerId(sticker.id)}
+                            aria-pressed={selectedStickerId === sticker.id}
+                            className={`h-full w-full rounded-lg overflow-hidden border-2 ${
+                              selectedStickerId === sticker.id
+                                ? 'border-primary-500'
+                                : 'border-gray-200 dark:border-dark-border'
+                            }`}
+                          >
+                            <img src={sticker.imageData} alt="" className="w-full h-full object-cover" />
+                          </button>
+                          <button
+                            aria-label="Eliminar sticker"
+                            title="Eliminar sticker"
+                            onClick={(e) => { e.stopPropagation(); deleteStickerById(sticker.id); }}
+                            className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-600 text-[11px] font-bold leading-none text-white shadow"
+                          >
+                            ×
+                          </button>
+                        </div>
                       ))}
                     </div>
                   </div>
@@ -2023,15 +2257,17 @@ export function PhotoEditorPage() {
 }
 
 // Componente para el overlay de recorte interactivo
-function CropOverlay({ 
-  cropRect, 
-  canvasScale, 
-  onChange, 
+function CropOverlay({
+  cropRect,
+  canvasScale,
+  bounds,
+  onChange,
   aspectRatio,
   showGrid,
-}: { 
+}: {
   cropRect: { x: number; y: number; width: number; height: number };
   canvasScale: number;
+  bounds: { width: number; height: number };
   onChange: (rect: { x: number; y: number; width: number; height: number }) => void;
   aspectRatio: number | null;
   showGrid?: boolean;
@@ -2044,48 +2280,63 @@ function CropOverlay({
     setDragging({ type, corner, startX: e.clientX, startY: e.clientY, startRect: { ...cropRect } });
   };
   
+  const MIN = 10;
+  const clampNum = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!dragging) return;
-    
+
     const dx = (e.clientX - dragging.startX) / canvasScale;
     const dy = (e.clientY - dragging.startY) / canvasScale;
-    
-    let newRect = { ...dragging.startRect };
-    
+    const start = dragging.startRect;
+    const BW = bounds.width || start.x + start.width;
+    const BH = bounds.height || start.y + start.height;
+
     if (dragging.type === 'move') {
-      newRect.x = Math.max(0, dragging.startRect.x + dx);
-      newRect.y = Math.max(0, dragging.startRect.y + dy);
-    } else if (dragging.type === 'corner') {
-      const corner = dragging.corner;
-      if (corner === 'tl') {
-        newRect.x = Math.max(0, dragging.startRect.x + dx);
-        newRect.width = Math.max(10, dragging.startRect.width - dx);
-        newRect.y = Math.max(0, dragging.startRect.y + dy);
-        newRect.height = Math.max(10, dragging.startRect.height - dy);
-      } else if (corner === 'tr') {
-        newRect.width = Math.max(10, dragging.startRect.width + dx);
-        newRect.y = Math.max(0, dragging.startRect.y + dy);
-        newRect.height = Math.max(10, dragging.startRect.height - dy);
-      } else if (corner === 'bl') {
-        newRect.x = Math.max(0, dragging.startRect.x + dx);
-        newRect.width = Math.max(10, dragging.startRect.width - dx);
-        newRect.height = Math.max(10, dragging.startRect.height + dy);
-      } else if (corner === 'br') {
-        newRect.width = Math.max(10, dragging.startRect.width + dx);
-        newRect.height = Math.max(10, dragging.startRect.height + dy);
-      }
-      
-      // Mantener aspect ratio si está definido
-      if (aspectRatio) {
-        if (['tl', 'bl'].includes(corner || '')) {
-          newRect.height = newRect.width / aspectRatio;
-        } else {
-          newRect.width = newRect.height * aspectRatio;
-        }
-      }
+      onChange({
+        x: clampNum(Math.round(start.x + dx), 0, Math.max(0, BW - start.width)),
+        y: clampNum(Math.round(start.y + dy), 0, Math.max(0, BH - start.height)),
+        width: start.width,
+        height: start.height,
+      });
+      return;
     }
-    
-    onChange(newRect);
+
+    // Esquinas: la esquina opuesta queda fija de ancla; la arrastrada se engancha
+    // a los límites de la imagen y al tamaño mínimo, y la proporción se mantiene
+    // desde el ancla (sin saltos).
+    const corner = dragging.corner || 'br';
+    const anchor = {
+      tl: { x: start.x + start.width, y: start.y + start.height, sx: -1, sy: -1, cx: start.x, cy: start.y },
+      tr: { x: start.x, y: start.y + start.height, sx: 1, sy: -1, cx: start.x + start.width, cy: start.y },
+      bl: { x: start.x + start.width, y: start.y, sx: -1, sy: 1, cx: start.x, cy: start.y + start.height },
+      br: { x: start.x, y: start.y, sx: 1, sy: 1, cx: start.x + start.width, cy: start.y + start.height },
+    }[corner] || { x: start.x, y: start.y, sx: 1, sy: 1, cx: start.x + start.width, cy: start.y + start.height };
+
+    let px = clampNum(anchor.cx + dx, 0, BW);
+    let py = clampNum(anchor.cy + dy, 0, BH);
+    px = anchor.sx > 0 ? Math.max(px, anchor.x + MIN) : Math.min(px, anchor.x - MIN);
+    py = anchor.sy > 0 ? Math.max(py, anchor.y + MIN) : Math.min(py, anchor.y - MIN);
+    px = clampNum(px, 0, BW);
+    py = clampNum(py, 0, BH);
+
+    if (aspectRatio) {
+      let w = Math.abs(px - anchor.x);
+      let h = w / aspectRatio;
+      const maxW = anchor.sx > 0 ? BW - anchor.x : anchor.x;
+      const maxH = anchor.sy > 0 ? BH - anchor.y : anchor.y;
+      if (h > maxH) { h = maxH; w = h * aspectRatio; }
+      if (w > maxW) { w = maxW; h = w / aspectRatio; }
+      px = anchor.x + anchor.sx * w;
+      py = anchor.y + anchor.sy * h;
+    }
+
+    onChange({
+      x: Math.round(Math.min(anchor.x, px)),
+      y: Math.round(Math.min(anchor.y, py)),
+      width: Math.max(MIN, Math.round(Math.abs(px - anchor.x))),
+      height: Math.max(MIN, Math.round(Math.abs(py - anchor.y))),
+    });
   };
   
   const handleMouseUp = () => {

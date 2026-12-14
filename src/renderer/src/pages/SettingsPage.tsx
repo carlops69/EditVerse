@@ -9,6 +9,7 @@ import {
   Github, Info, AlertCircle, ChevronRight, Palette,
   Folder, RefreshCw, Download, Trash2, Keyboard, RotateCcw, Database,
 } from 'lucide-react';
+import logoUrl from '../assets/logo.png';
 
 const THEMES = [
   { id: 'light', name: 'Claro', icon: Sun, description: 'Interfaz clara' },
@@ -670,10 +671,8 @@ export function SettingsPage() {
             <SettingsSection title={t('settings.tabs.about')}>
               <div className="space-y-6 max-w-2xl">
                 <div className="text-center py-8">
-                  <div className="w-24 h-24 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-primary-600 to-blue-600 flex items-center justify-center shadow-xl">
-                    <span className="text-5xl font-bold text-white">EV</span>
-                  </div>
-                  <h2 className="text-3xl font-bold text-gray-900 dark:text-gray-100 mb-1">EditVerse</h2>
+                  <img src={logoUrl} alt="EditVerse" className="mx-auto mb-6 w-48 max-w-full rounded-2xl shadow-xl" />
+                  <h2 className="sr-only">EditVerse</h2>
                   <p className="text-sm font-medium text-primary-600 dark:text-primary-400 mb-4">Creado por CATH69</p>
                   <p className="text-gray-600 dark:text-gray-400 mb-4">
                     {t('settings.about.description')}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Minus, Square, X } from 'lucide-react';
 import { useElectron } from '../../store';
+import iconUrl from '../../assets/icon.png';
 
 // Barra superior única: sustituye a la barra nativa de Windows y al menú
 // de Electron. La ventana va sin frame; esta barra arrastra la ventana
@@ -37,7 +38,7 @@ export function TitleBar() {
       }}
     >
       <div className="flex items-center gap-2 pl-3">
-        <span className="flex h-5 w-5 items-center justify-center rounded bg-primary-600 text-[10px] font-bold text-white">EV</span>
+        <img src={iconUrl} alt="" className="h-5 w-5 rounded-[5px]" />
         <span className="text-xs font-medium tracking-wide">EditVerse</span>
       </div>
       <div className="titlebar-nodrag ml-auto flex h-full items-stretch">

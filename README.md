@@ -135,9 +135,11 @@ EditVerse/
 ├── tailwind.config.js        # Configuración Tailwind
 ├── assets/                   # Recursos (icono, licencia, NSIS)
 │   ├── icon.ico
-│   ├── icon.svg
+│   ├── icon-512.png
+│   ├── icon-256.png
 │   ├── license.txt
 │   └── installer.nsh
+├── originales/               # Imágenes originales del logo/icono (create-icon.py, requiere Pillow)
 └── src/
     └── renderer/             # App React (renderer process)
         ├── index.html
