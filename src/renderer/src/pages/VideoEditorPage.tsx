@@ -20,7 +20,7 @@ import {
   Image as ImageIcon, Film, Music, Clock, ChevronDown, ChevronLeft, ChevronRight,
   Layers, Sparkles, Sliders, Square, MousePointer,
   ZoomIn, ZoomOut, Link2, Unlink2,
-  Eye, EyeOff, Lock, Upload, Save, Undo2, Redo2, Library,
+  Eye, EyeOff, Lock, Upload, Save, Undo2, Redo2, Library, Type, Pencil,
 } from 'lucide-react';
 
 // ============================================
@@ -198,6 +198,7 @@ export function VideoEditorPage() {
   const [showKeyframes, setShowKeyframes] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<'clip' | 'color' | 'audio' | 'texto'>('clip');
   const [textElementsV, setTextElementsV] = useState<VideoTextElement[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [newText, setNewText] = useState('');
   const [newTextColor, setNewTextColor] = useState('#ffffff');
   const [newTextSize, setNewTextSize] = useState(28);
@@ -207,6 +208,14 @@ export function VideoEditorPage() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  // Clip cargado en el <audio> de preview: el bucle rAF solo hace seek al
+  // cambiar de clip o si hay deriva; sin esto, asignar currentTime en cada
+  // frame era un seek constante (~60/s) y el audio se oía entrecortado.
+  const audioLoadedClipIdRef = useRef<string | null>(null);
+  // Arrastre de textos en el monitor: posición inicial y tamaño del overlay
+  const textDragRef = useRef<{ id: string; pointerId: number; startX: number; startY: number; origX: number; origY: number; width: number; height: number } | null>(null);
+  // Arrastre de clips de texto en su línea del timeline (mover / recortar bordes)
+  const textClipDragRef = useRef<{ id: string; pointerId: number; mode: 'move' | 'left' | 'right'; startX: number; origStart: number; origEnd: number } | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioFileInputRef = useRef<HTMLInputElement>(null);
@@ -244,10 +253,13 @@ export function VideoEditorPage() {
     const maxEnd = Math.max(
       ...clips.map(c => c.endTime),
       ...audioClips.map(c => c.endTime),
+      // Los textos (p. ej. cues SRT) pueden rebasar el final del medio: si no
+      // contaran, moverlos en la lane los clampaba de golpe a este total.
+      ...textElementsV.map((t) => t.end),
       0
     );
     return Math.max(maxEnd, 30);
-  }, [clips, audioClips]);
+  }, [clips, audioClips, textElementsV]);
 
   const selectedClip = useMemo(() => 
     clips.find(c => c.id === selectedClipId) || 
@@ -376,7 +388,10 @@ export function VideoEditorPage() {
         previewAudioClip.inPoint,
         Math.min(previewAudioClip.outPoint, previewAudioClip.inPoint + (timelinePosition - previewAudioClip.startTime))
       );
-      if (Math.abs(a.currentTime - t) > 0.05) a.currentTime = t;
+      if (Math.abs(a.currentTime - t) > 0.05) {
+        a.currentTime = t;
+        audioLoadedClipIdRef.current = previewAudioClip.id;
+      }
       a.volume = audioGainAt(timelinePosition, previewAudioClip);
     }
   }, [timelinePosition, isPlaying, previewClip, previewAudioClip]);
@@ -403,7 +418,16 @@ export function VideoEditorPage() {
       setClips(normalizedClips);
       setAudioClips(currentVideoProject.audioClips || []);
       setTracks(currentVideoProject.tracks || tracks);
-      setTextElementsV(currentVideoProject.textElements || []);
+      // Normalizar textos de proyectos viejos al cargar: color no-hex, size u
+      // opacity ausentes rompían el picker del inspector y el export.
+      setTextElementsV((currentVideoProject.textElements || []).map((t) => ({
+        ...t,
+        color: /^#[0-9a-fA-F]{6}$/.test(t.color || '') ? t.color : '#ffffff',
+        size: Number.isFinite(t.size) && t.size > 0 ? t.size : 28,
+        opacity: Number.isFinite(t.opacity) ? Math.min(1, Math.max(0, t.opacity)) : 1,
+        x: Number.isFinite(t.x) ? t.x : 50,
+        y: Number.isFinite(t.y) ? t.y : 85,
+      })));
       if (savedHashPidRef.current !== currentVideoProject.id) {
         savedHashPidRef.current = currentVideoProject.id;
         savedHashRef.current = clipsHash(
@@ -516,11 +540,36 @@ export function VideoEditorPage() {
       setTimelinePosition(newPos);
 
       const pc = clipAtPosition(newPos);
-      if (videoRef.current && pc) videoRef.current.currentTime = mediaTimeFor(newPos, pc);
+      const v = videoRef.current;
+      if (v && pc) {
+        // Solo corregir deriva real: un seek por frame entrecortaba igual el vídeo.
+        const t = mediaTimeFor(newPos, pc);
+        if (Math.abs(v.currentTime - t) > 0.35) v.currentTime = t;
+        // Recuperar el vídeo pausado en un hueco al entrar en el clip (si el
+        // play() anterior se abortó en el cambio de src, reintentarlo aquí).
+        if (v.paused && v.readyState >= 2) v.play().catch(() => {});
+      } else if (v && !v.paused) {
+        v.pause();
+      }
       const ac = audioClipAtPosition(newPos);
-      if (audioRef.current && ac) {
-        audioRef.current.currentTime = Math.max(ac.inPoint, Math.min(ac.outPoint, ac.inPoint + (newPos - ac.startTime)));
-        audioRef.current.volume = audioGainAt(newPos, ac);
+      const a = audioRef.current;
+      if (a) {
+        if (!ac) {
+          if (!a.paused) a.pause();
+          audioLoadedClipIdRef.current = null;
+        } else {
+          const t = Math.max(ac.inPoint, Math.min(ac.outPoint, ac.inPoint + (newPos - ac.startTime)));
+          if (audioLoadedClipIdRef.current !== ac.id || Math.abs(a.currentTime - t) > 0.3) {
+            audioLoadedClipIdRef.current = ac.id;
+            a.currentTime = t;
+            if (a.paused) a.play().catch(() => {});
+          }
+          const vol = audioGainAt(newPos, ac);
+          if (Math.abs(a.volume - vol) > 0.01) a.volume = vol;
+          // Si el play() del cambio de clip se abortó al cargar la nueva src,
+          // el elemento queda pausado: reintentarlo (la deriva lo taparía 0,3s).
+          if (a.paused && a.readyState >= 2) a.play().catch(() => {});
+        }
       }
 
       if (newPos < totalDuration) {
@@ -628,17 +677,17 @@ export function VideoEditorPage() {
   // ===== FUNCIONES =====
   const togglePlay = () => {
     if (clips.length === 0 && audioClips.length === 0) return;
-    setIsPlaying(prev => {
-      const next = !prev;
-      if (next) {
-        if (videoRef.current) videoRef.current.play().catch(() => {});
-        if (audioRef.current) audioRef.current.play().catch(() => {});
-      } else {
-        if (videoRef.current) videoRef.current.pause();
-        if (audioRef.current) audioRef.current.pause();
-      }
-      return next;
-    });
+    // Sin efectos dentro del updater de setState: React puede invocarlo dos
+    // veces (StrictMode) y el play/pause se dispararía duplicado.
+    const next = !isPlaying;
+    setIsPlaying(next);
+    if (next) {
+      if (videoRef.current) videoRef.current.play().catch(() => {});
+      if (audioRef.current) audioRef.current.play().catch(() => {});
+    } else {
+      if (videoRef.current) videoRef.current.pause();
+      if (audioRef.current) audioRef.current.pause();
+    }
   };
 
   const stepFrame = (frames: number) => {
@@ -651,8 +700,10 @@ export function VideoEditorPage() {
     const pc = clipAtPosition(newPos);
     if (videoRef.current && pc) videoRef.current.currentTime = mediaTimeFor(newPos, pc);
     const ac = audioClipAtPosition(newPos);
-    if (audioRef.current && ac)
+    if (audioRef.current && ac) {
       audioRef.current.currentTime = Math.max(ac.inPoint, Math.min(ac.outPoint, ac.inPoint + (newPos - ac.startTime)));
+      audioLoadedClipIdRef.current = null;
+    }
   };
 
   const seekTo = (time: number) => {
@@ -663,8 +714,10 @@ export function VideoEditorPage() {
     const pc = clipAtPosition(clamped);
     if (videoRef.current && pc) videoRef.current.currentTime = mediaTimeFor(clamped, pc);
     const ac = audioClipAtPosition(clamped);
-    if (audioRef.current && ac)
+    if (audioRef.current && ac) {
       audioRef.current.currentTime = Math.max(ac.inPoint, Math.min(ac.outPoint, ac.inPoint + (clamped - ac.startTime)));
+      audioLoadedClipIdRef.current = null;
+    }
   };
 
   // Importación real (mismo camino que Home/Sidebar: lib/mediaImport).
@@ -1181,7 +1234,142 @@ export function VideoEditorPage() {
       opacity: 1,
     };
     setTextElementsV((prev) => [...prev, el].sort((a, b) => a.start - b.start));
+    setSelectedTextId(el.id);
     setNewText('');
+  };
+
+  const updateTextElement = (id: string, updates: Partial<VideoTextElement>) =>
+    // Reordenar por inicio: la lista del inspector y el orden de pintado en
+    // monitor/export quedan cronológicos también tras arrastrar.
+    setTextElementsV((prev) => prev.map((x) => (x.id === id ? { ...x, ...updates } : x)).sort((a, b) => a.start - b.start));
+
+  // Editar un texto ya creado: selecciona, abre la pestaña Texto y enfoca el campo.
+  const editTextElement = (el: VideoTextElement) => {
+    setSelectedTextId(el.id);
+    setInspectorTab('texto');
+    // Sin clip seleccionado el inspector muestra un placeholder y el campo de
+    // edición ni siquiera existe en el DOM: seleccionar el primer clip.
+    if (!selectedClip) {
+      const first = clipsRef.current[0] || audioClipsRef.current[0];
+      if (first) setSelectedClipId(first.id);
+    }
+    const tryFocus = () => {
+      const input = document.getElementById(`text-edit-${el.id}`) as HTMLInputElement | null;
+      if (!input) return;
+      input.focus();
+      input.select();
+    };
+    requestAnimationFrame(() => {
+      tryFocus();
+      setTimeout(tryFocus, 80);
+    });
+  };
+
+  // Arrastrar textos en el monitor: la capa no tenía ningún manejador (ni
+  // pointer-events), así que el texto nacía centrado abajo y no se movía.
+  const handleTextPointerDown = (e: React.PointerEvent<HTMLDivElement>, el: VideoTextElement) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.isPrimary) return;
+    setSelectedTextId(el.id);
+    const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return;
+    textDragRef.current = {
+      id: el.id,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: el.x,
+      origY: el.y,
+      width: rect.width,
+      height: rect.height,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Sin captura el arrastre sigue con los eventos del elemento
+    }
+  };
+
+  const handleTextPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = textDragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) return;
+    const x = Math.max(0, Math.min(100, drag.origX + ((e.clientX - drag.startX) / drag.width) * 100));
+    const y = Math.max(0, Math.min(100, drag.origY + ((e.clientY - drag.startY) / drag.height) * 100));
+    updateTextElement(drag.id, { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 });
+  };
+
+  const endTextDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = textDragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    textDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // La captura ya estaba liberada
+    }
+  };
+
+  // Clips de la línea de textos: arrastrar el cuerpo mueve el texto en el
+  // tiempo; los bordes recortan su duración (mínima 0,1s).
+  const handleTextClipDown = (e: React.PointerEvent<HTMLDivElement>, el: VideoTextElement) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.isPrimary) return;
+    setSelectedTextId(el.id);
+    // La zona manda: a <=10px de un borde se recorta, en el centro se mueve.
+    // (Los tiradores visuales son pointer-events-none para no robar la captura.)
+    const rect = e.currentTarget.getBoundingClientRect();
+    const rel = e.clientX - rect.left;
+    const mode: 'move' | 'left' | 'right' =
+      rect.width <= 20
+        ? rel <= rect.width / 2
+          ? 'left'
+          : 'right'
+        : rel <= 10
+          ? 'left'
+          : rel >= rect.width - 10
+            ? 'right'
+            : 'move';
+    textClipDragRef.current = { id: el.id, pointerId: e.pointerId, mode, startX: e.clientX, origStart: el.start, origEnd: el.end };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Sin captura el arrastre sigue con los eventos del elemento
+    }
+  };
+
+  const handleTextClipMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = textClipDragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) return;
+    const scale = timelineScaleRef.current || 100;
+    const round05 = (v: number) => Math.round(v * 20) / 20;
+    const dt = (e.clientX - drag.startX) / scale;
+    const total = totalDurationRef.current;
+    if (drag.mode === 'move') {
+      const dur = drag.origEnd - drag.origStart;
+      const start = Math.max(0, Math.min(Math.max(0, total - dur), round05(drag.origStart + dt)));
+      updateTextElement(drag.id, { start, end: start + dur });
+    } else if (drag.mode === 'left') {
+      const start = Math.max(0, Math.min(drag.origEnd - 0.1, round05(drag.origStart + dt)));
+      updateTextElement(drag.id, { start });
+    } else {
+      const end = Math.max(drag.origStart + 0.1, Math.min(total, round05(drag.origEnd + dt)));
+      updateTextElement(drag.id, { end });
+    }
+  };
+
+  const handleTextClipUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = textClipDragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    textClipDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // La captura ya estaba liberada
+    }
   };
 
   const parseSrtTime = (s: string): number => {
@@ -1379,7 +1567,7 @@ export function VideoEditorPage() {
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-gray-950">
           <div id="ev-monitor" className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
             {previewClip?.fileData ? (
-              <div className="relative flex max-h-full max-w-full items-center justify-center">
+              <div className="relative flex max-h-full max-w-full items-center justify-center" onPointerDown={() => setSelectedTextId(null)}>
               <video
                 key={previewClip.id}
                 ref={videoRef}
@@ -1399,7 +1587,7 @@ export function VideoEditorPage() {
                   .map((el) => (
                     <div
                       key={el.id}
-                      className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap font-semibold"
+                      className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-move touch-none select-none whitespace-nowrap rounded px-1 font-semibold ${selectedTextId === el.id ? 'ring-2 ring-primary-400' : ''}`}
                       style={{
                         left: `${el.x}%`,
                         top: `${el.y}%`,
@@ -1407,6 +1595,15 @@ export function VideoEditorPage() {
                         color: el.color,
                         opacity: el.opacity,
                         textShadow: '0 1px 6px rgba(0,0,0,0.85)',
+                      }}
+                      onPointerDown={(e) => handleTextPointerDown(e, el)}
+                      onPointerMove={handleTextPointerMove}
+                      onPointerUp={endTextDrag}
+                      onPointerCancel={endTextDrag}
+                      onLostPointerCapture={endTextDrag}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        editTextElement(el);
                       }}
                     >
                       {el.text}
@@ -1611,7 +1808,7 @@ export function VideoEditorPage() {
 
               {inspectorTab === 'texto' && (
                 <div className="space-y-3">
-                  <p className="text-xs text-gray-400">El texto aparece sobre el monitor y se quema en el export. Se añade en el playhead ({formatTime(timelinePosition)}).</p>
+                  <p className="text-xs text-gray-400">El texto aparece sobre el monitor y se quema en el export. Se añade en el playhead ({formatTime(timelinePosition)}). Arrastra el texto en el monitor para moverlo de sitio, y en su línea del timeline para cambiar cuándo aparece y cuánto dura.</p>
                   <input
                     type="text"
                     value={newText}
@@ -1634,18 +1831,104 @@ export function VideoEditorPage() {
                   ) : (
                     <div className="space-y-1.5">
                       {textElementsV.map((el) => (
-                        <div key={el.id} className="flex items-center gap-2 rounded-lg bg-gray-700/60 px-2 py-1.5">
-                          <span className="min-w-0 flex-1 truncate text-sm text-gray-200">{el.text}</span>
-                          <span className="flex-shrink-0 font-mono text-[11px] text-gray-400">
-                            {formatTime(el.start)} → {formatTime(el.end)}
-                          </span>
-                          <button
-                            onClick={() => setTextElementsV((prev) => prev.filter((x) => x.id !== el.id))}
-                            className="flex-shrink-0 rounded px-1.5 py-0.5 text-xs text-red-300 hover:bg-red-600/30"
-                            aria-label={`Borrar texto ${el.text}`}
+                        <div key={el.id}>
+                          <div
+                            className={`flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 ${selectedTextId === el.id ? 'bg-primary-600/40' : 'bg-gray-700/60'}`}
+                            onClick={() => {
+                              setSelectedTextId(el.id);
+                              seekTo(el.start);
+                            }}
                           >
-                            ×
-                          </button>
+                            <span className="min-w-0 flex-1 truncate text-sm text-gray-200">{el.text}</span>
+                            <span className="flex-shrink-0 font-mono text-[11px] text-gray-400">
+                              {formatTime(el.start)} → {formatTime(el.end)}
+                            </span>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                editTextElement(el);
+                              }}
+                              className="flex-shrink-0 rounded px-1.5 py-0.5 text-xs text-primary-300 hover:bg-primary-600/30"
+                              aria-label={`Editar texto ${el.text}`}
+                              title="Editar texto"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setTextElementsV((prev) => prev.filter((x) => x.id !== el.id));
+                                if (selectedTextId === el.id) setSelectedTextId(null);
+                              }}
+                              className="flex-shrink-0 rounded px-1.5 py-0.5 text-xs text-red-300 hover:bg-red-600/30"
+                              aria-label={`Borrar texto ${el.text}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                          {selectedTextId === el.id && (
+                            <div className="mt-1 space-y-2 px-0.5">
+                              <div>
+                                <label className="mb-0.5 block text-[11px] text-gray-400">Texto</label>
+                                <input
+                                  id={`text-edit-${el.id}`}
+                                  type="text"
+                                  value={el.text}
+                                  onChange={(e) => updateTextElement(el.id, { text: e.target.value })}
+                                  onBlur={(e) => {
+                                    // Texto vacío al salir del campo: fuera (nada de clips fantasma)
+                                    if (!e.target.value.trim()) {
+                                      setTextElementsV((prev) => prev.filter((x) => x.id !== el.id));
+                                      if (selectedTextId === el.id) setSelectedTextId(null);
+                                    }
+                                  }}
+                                  placeholder="Texto de este clip…"
+                                  aria-label="Contenido del texto"
+                                  className="input-field w-full bg-gray-700 text-white"
+                                />
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <input type="color" value={el.color} onChange={(e) => updateTextElement(el.id, { color: e.target.value })} className="h-8 w-10 cursor-pointer rounded border-0 p-0" aria-label="Color del texto creado" />
+                                <input type="range" min={12} max={72} step={1} value={el.size} onChange={(e) => updateTextElement(el.id, { size: parseInt(e.target.value) })} className="flex-1 accent-primary-500" aria-label="Tamaño del texto creado" />
+                                <span className="w-10 text-right font-mono text-xs text-gray-400">{el.size}px</span>
+                              </div>
+                              <div>
+                                <label className="mb-0.5 block text-[11px] text-gray-400">Opacidad: {Math.round(el.opacity * 100)}%</label>
+                                <input type="range" min={5} max={100} step={1} value={Math.round(el.opacity * 100)} onChange={(e) => updateTextElement(el.id, { opacity: parseInt(e.target.value) / 100 })} className="w-full accent-primary-500" aria-label="Opacidad del texto creado" />
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label className="mb-0.5 block text-[11px] text-gray-400">Inicio (s)</label>
+                                  <DecimalInput
+                                    value={Math.round(el.start * 20) / 20}
+                                    min={0}
+                                    max={Math.max(0, totalDuration - (el.end - el.start))}
+                                    fallback={el.start}
+                                    placeholder="Inicio"
+                                    ariaLabel="Inicio del texto en segundos"
+                                    onCommit={(n) => {
+                                      // Mover el inicio conserva la duración (como arrastrar en la lane)
+                                      const dur = el.end - el.start;
+                                      const ns = Math.max(0, Math.min(n, Math.max(0, totalDuration - dur)));
+                                      updateTextElement(el.id, { start: ns, end: ns + dur });
+                                    }}
+                                  />
+                                </div>
+                                <div>
+                                  <label className="mb-0.5 block text-[11px] text-gray-400">Duración (s)</label>
+                                  <DecimalInput
+                                    value={Math.round((el.end - el.start) * 20) / 20}
+                                    min={0.1}
+                                    max={Math.max(0.1, totalDuration - el.start)}
+                                    fallback={el.end - el.start}
+                                    placeholder="Duración"
+                                    ariaLabel="Duración del texto en segundos"
+                                    onCommit={(n) => updateTextElement(el.id, { end: Math.min(totalDuration, el.start + n) })}
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1758,6 +2041,7 @@ export function VideoEditorPage() {
             {/* Pistas */}
             <div className="relative" style={{ minHeight: tracks.length * 64 }}>
               {tracks.map((track, trackIndex) => (
+                <React.Fragment key={track.id}>
                 <motion.div
                   key={track.id}
                   layout
@@ -1906,6 +2190,59 @@ export function VideoEditorPage() {
                     </div>
                   </div>
                 </motion.div>
+                {/* Línea de textos tras la última pista de vídeo: un clip por texto */}
+                {track.type === 'video' && tracks.filter((t) => t.type === 'video').pop()?.id === track.id && (
+                  <div className="relative flex border-b border-gray-800" style={{ height: 36 }}>
+                    <div className="flex w-36 flex-shrink-0 items-center gap-1.5 border-r border-gray-700 bg-gray-800 px-2">
+                      <Type className="h-3.5 w-3.5 text-purple-400" />
+                      <span className="whitespace-nowrap text-xs font-medium text-purple-400">Textos</span>
+                      <span className="ml-auto whitespace-nowrap text-[11px] text-gray-500">{textElementsV.length} textos</span>
+                    </div>
+                    <div
+                      className="relative flex-shrink-0"
+                      style={{ width: timeToPixel(totalDuration) + 200 }}
+                      onClick={handleTimelineClick}
+                    >
+                      {textElementsV.map((el) => {
+                        const active = timelinePosition >= el.start && timelinePosition < el.end;
+                        const sel = selectedTextId === el.id;
+                        return (
+                          <div
+                            key={el.id}
+                            title={`Texto: ${el.text} (${el.start.toFixed(1)}s → ${el.end.toFixed(1)}s). Arrastra para moverlo en el tiempo; tira de los bordes para cambiar cuánto dura.`}
+                            className={`absolute bottom-1 top-1 flex cursor-grab touch-none items-center overflow-hidden rounded active:cursor-grabbing ${active ? 'bg-purple-500' : 'bg-purple-700/80'} ${sel ? 'z-10 ring-2 ring-white/90' : ''}`}
+                            style={{ left: timeToPixel(el.start), width: Math.max(10, timeToPixel(el.end - el.start)) }}
+                            onPointerDown={(e) => handleTextClipDown(e, el)}
+                            onPointerMove={handleTextClipMove}
+                            onPointerUp={handleTextClipUp}
+                            onPointerCancel={handleTextClipUp}
+                            onLostPointerCapture={handleTextClipUp}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              editTextElement(el);
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="pointer-events-none absolute bottom-0 left-0 top-0 flex w-2.5 items-center justify-center">
+                              <span className="h-3 w-0.5 rounded-full bg-white/70" />
+                            </div>
+                            <span className="min-w-0 flex-1 truncate px-3 text-[11px] font-medium text-white">{el.text}</span>
+                            <span className="flex-shrink-0 pr-3 text-[10px] text-white/70">{(el.end - el.start).toFixed(1)}s</span>
+                            <div className="pointer-events-none absolute bottom-0 right-0 top-0 flex w-2.5 items-center justify-center">
+                              <span className="h-3 w-0.5 rounded-full bg-white/70" />
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {textElementsV.length === 0 && (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] text-gray-500">
+                          Añade un texto en la pestaña Texto y aparecerá aquí como clip
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+                </React.Fragment>
               ))}
               <motion.div
                 className="pointer-events-none absolute bottom-0 top-0 z-20 w-1 bg-primary-400"

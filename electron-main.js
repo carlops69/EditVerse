@@ -355,7 +355,10 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
         // partir de ahí en el export (la preview sí muestra el texto entero).
         const esc = String(el.text).replace(/\\/g, '\\\\').replace(/'/g, '’').replace(/%/g, '%%');
         const col = String(el.color || '#ffffff').replace('#', '0x');
-        parts.push(`[${curLabel}]drawtext=fontfile='${fontFile}':text='${esc}':fontcolor=${col}:fontsize=${Math.round(((el.size || 28) * H) / 720)}:x='(w-text_w)*${(el.x || 50) / 100}':y='(h-text_h)*${(el.y || 85) / 100}':alpha=${el.opacity ?? 1}:enable='between(t,${el.start || 0},${el.end || 0})'[vt${ti}]`);
+        // x/y en la preview son el CENTRO del texto (% del monitor): al
+        // exportar hay que centrar igual (w*p - text_w/2), no anclar la
+        // esquina. ?? conserva el 0 del borde (con || caía al 50/85 por defecto).
+        parts.push(`[${curLabel}]drawtext=fontfile='${fontFile}':text='${esc}':fontcolor=${col}:fontsize=${Math.round(((el.size || 28) * H) / 720)}:x='w*${(el.x ?? 50) / 100}-text_w/2':y='h*${(el.y ?? 85) / 100}-text_h/2':alpha=${el.opacity ?? 1}:enable='between(t,${el.start || 0},${el.end || 0})'[vt${ti}]`);
         curLabel = `vt${ti}`;
       });
     } else if (textElements.some((el) => el.text)) {
