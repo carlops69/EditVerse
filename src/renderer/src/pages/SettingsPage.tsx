@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useAppStore, useElectron } from '../store';
 import { useToast } from '../components/ui/ToastContainer';
 import { SHORTCUT_DEFS, FIXED_SHORTCUTS, getBoundCode, codeLabel, isReservedCode, eventCode } from '../lib/shortcuts';
+import { releaseNotesToText } from '../lib/releaseNotes';
 import { 
   Sun, Moon, Monitor, Globe, Bell, CheckCircle, Loader2, 
   Github, Info, AlertCircle, ChevronRight, Palette,
@@ -555,7 +556,7 @@ export function SettingsPage() {
                         {t('settings.updates.releaseNotes')}
                       </p>
                       <div className="prose prose-sm dark:prose-invert max-w-none text-gray-700 dark:text-gray-300 whitespace-pre-wrap">
-                        {updateInfo.releaseNotes}
+                        {releaseNotesToText(updateInfo.releaseNotes)}
                       </div>
                     </div>
                   )}

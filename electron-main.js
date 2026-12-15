@@ -144,7 +144,19 @@ async function checkForUpdates(_showNoUpdateDialog = false) {
   // diseño de la app (toast de "última versión" / banner de actualización).
   try {
     const result = await autoUpdater.checkForUpdates();
-    return result || null;
+    if (!result) return null;
+    // Devolver SOLO datos planos: el resultado de electron-updater incluye el
+    // cancellationToken (objeto con funciones) y por IPC eso explota con
+    // «An object could not be cloned» al pulsar «Buscar actualizaciones».
+    const info = result.updateInfo || {};
+    return {
+      updateInfo: {
+        version: info.version,
+        releaseNotes: info.releaseNotes,
+        releaseDate: info.releaseDate,
+        files: (info.files || []).map((f) => ({ url: f.url, sha512: f.sha512, size: f.size })),
+      },
+    };
   } catch (error) {
     log.error('Error checking for updates:', error);
     return { error: error.message };

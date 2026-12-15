@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { Download, X, Info, AlertCircle, CheckCircle, Loader2 } from 'lucide-react';
 import { useElectron } from '../../store';
+import { releaseNotesToText } from '../../lib/releaseNotes';
 
 interface UpdateNotificationProps {
   updateInfo: {
@@ -213,7 +214,7 @@ export function UpdateNotification({ updateInfo, onDismiss, onInstall }: UpdateN
                 <div>
                   <p className="text-sm text-gray-500 dark:text-gray-400 mb-2">{t('settings.updates.releaseNotes')}</p>
                   <div className="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap text-gray-700 dark:text-gray-300">
-                    {updateInfo.releaseNotes || 'No hay notas de versión disponibles.'}
+                    {releaseNotesToText(updateInfo.releaseNotes) || 'No hay notas de versión disponibles.'}
                   </div>
                 </div>
               </div>
