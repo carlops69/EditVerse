@@ -13,30 +13,33 @@ test.describe('Video Editor', () => {
 
   test('should show video editor interface', async ({ page }) => {
     await expect(page.locator('text=Editor de Videos')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('video')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('text=Línea de tiempo')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#ev-monitor')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Selección' })).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('text=Pistas')).toBeVisible({ timeout: 10000 });
   });
 
   test('should have sidebar with clips', async ({ page }) => {
-    await expect(page.locator('text=No hay clips')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('button[aria-label="Agregar videos"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('text=Sin medios todavía.')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Vídeo', exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('aside', { hasText: 'Sin medios todavía.' }).getByRole('button', { name: 'Audio', exact: true })).toBeVisible({ timeout: 10000 });
   });
 
   test('should have timeline controls', async ({ page }) => {
-    await expect(page.locator('button[aria-label="Reproducir"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('button[aria-label="Ir al inicio"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('button[aria-label="Retroceder 5s"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('button[aria-label="Adelantar 5s"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('button[aria-label="Ir al final"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Reproducir' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Ir al inicio' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Retroceder 1 s' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Avanzar 1 s' })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Ir al final' })).toBeVisible({ timeout: 10000 });
   });
 
   test('should have export button', async ({ page }) => {
-    await expect(page.locator('button[aria-label="Exportar"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('button', { name: 'Exportar' })).toBeVisible({ timeout: 10000 });
   });
 
   test('should show zoom controls for timeline', async ({ page }) => {
-    await expect(page.locator('input[type="range"]')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('text=px/s')).toBeVisible({ timeout: 10000 });
+    const zoom = page.getByRole('slider', { name: 'Zoom del timeline' });
+    await expect(zoom).toBeVisible({ timeout: 10000 });
+    await expect(zoom).toHaveValue('100');
   });
 });
 

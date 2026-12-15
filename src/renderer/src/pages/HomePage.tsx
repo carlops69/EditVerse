@@ -300,7 +300,7 @@ export function HomePage() {
       <footer className="px-8 py-8 border-t border-gray-200 dark:border-dark-border bg-white/50 dark:bg-dark-card/50">
         <div className="max-w-6xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            EditVerse v{appVersion} • Hecho por CATH69 con Electron, React, FFmpeg.wasm y Canvas API
+            EditVerse v{appVersion} • Hecho por CATH69 con Electron, React, FFmpeg y Canvas API
           </p>
           <div className="flex items-center gap-6">
             <a 

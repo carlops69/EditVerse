@@ -1,6 +1,6 @@
 {
   "name": "editverse",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "EditVerse - Editor de fotos y videos profesional, gratuito y de código abierto",
   "main": "electron-main.js",
   "scripts": {
@@ -17,9 +17,6 @@
     "test:report": "playwright show-report"
   },
   "dependencies": {
-    "@ffmpeg/core": "^0.12.6",
-    "@ffmpeg/ffmpeg": "^0.12.10",
-    "@ffmpeg/util": "^0.12.1",
     "date-fns": "^2.30.0",
     "electron-log": "^5.1.0",
     "electron-updater": "^6.1.8",

@@ -226,22 +226,6 @@ ipcMain.handle('fs:exists', async (event, filePath) => {
   }
 });
 
-// Core de FFmpeg local (evita depender de CDN)
-ipcMain.handle('ffmpeg:get-core', async () => {
-  const dir = app.isPackaged
-    ? path.join(process.resourcesPath, 'ffmpeg-core')
-    : path.join(__dirname, 'node_modules', '@ffmpeg', 'core', 'dist', 'esm');
-  try {
-    const [js, wasm] = await Promise.all([
-      fs.promises.readFile(path.join(dir, 'ffmpeg-core.js')),
-      fs.promises.readFile(path.join(dir, 'ffmpeg-core.wasm')),
-    ]);
-    return { success: true, js: js.toString('base64'), wasm: wasm.toString('base64') };
-  } catch (error) {
-    return { success: false, error: error.message };
-  }
-});
-
 // Exportar video usando fluent-ffmpeg en el proceso principal
 ipcMain.handle('video:export', async (event, exportData, outputPath) => {
   // Contrato único: renderer manda { clips, audioClips, transitions, preset }
@@ -308,12 +292,14 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
 
   const isGif = preset.codec === 'gif';
   let textDropped = false;
+  const videoTracks = tracks.filter((t) => t.type === 'video');
+  const audioTracks = tracks.filter((t) => t.type === 'audio');
   const effVolVideo = (clip) => {
-    const tr = tracks[clip.track || 0];
+    const tr = videoTracks[clip.track || 0];
     return clip.muted || tr?.muted ? 0 : (clip.volume ?? 1) * (tr?.volume ?? 1);
   };
   const effVolAudio = (clip) => {
-    const tr = tracks[(clip.track || 0) + 2];
+    const tr = audioTracks[clip.track || 0];
     return clip.muted || tr?.muted ? 0 : (clip.volume ?? 1) * (tr?.volume ?? 1);
   };
   const gradeFilters = (clip) => {
@@ -412,6 +398,18 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
     return { filter: parts.join(';'), hasAudio: alabels.length > 0 };
   };
 
+  // Duración total estimada del export para el % (con complexFilter,
+  // prog.percent suele venir vacío: se calcula desde el timemark).
+  const totalExportSec = Math.max(0.1, exportClips.reduce((acc, clip) => {
+    const s = clip.inPoint ?? clip.startTime ?? 0;
+    const e = clip.outPoint ?? clip.endTime ?? s;
+    return acc + Math.max(0, e - s) / (clip.speed || 1);
+  }, 0));
+  const timemarkSec = (tm) => {
+    if (!tm) return 0;
+    return String(tm).split(':').reduce((acc, part) => acc * 60 + (parseFloat(part) || 0), 0);
+  };
+
   const runOnce = (withAudio) => new Promise((resolve, reject) => {
     const { filter, hasAudio } = buildFilters(withAudio);
     const cmd = ffmpeg();
@@ -430,7 +428,8 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
       .output(outputPath)
       .on('start', (c) => console.log('[ffmpeg] start:', c))
       .on('progress', (prog) => {
-        if (prog.percent) event.sender.send('video:export-progress', Math.round(prog.percent));
+        const pct = prog.percent != null ? prog.percent : Math.min(100, (timemarkSec(prog.timemark) / totalExportSec) * 100);
+        if (Number.isFinite(pct)) event.sender.send('video:export-progress', Math.max(0, Math.min(100, Math.round(pct))));
       })
       .on('end', () => resolve(true))
       .on('error', (err) => reject(err))

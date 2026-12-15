@@ -774,7 +774,7 @@ export function SettingsPage() {
                     <p>Electron v29+</p>
                     <p>React 18 + Vite</p>
                     <p>Tailwind CSS + Framer Motion</p>
-                    <p>FFmpeg.wasm (@ffmpeg/ffmpeg)</p>
+                    <p>FFmpeg nativo (ffmpeg-static)</p>
                     <p>Canvas API (navegador)</p>
                     <p>Zustand (estado)</p>
                     <p>i18next (i18n)</p>

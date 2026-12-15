@@ -73,7 +73,7 @@ npm run build:win
 | Estilos | Tailwind CSS + Framer Motion |
 | Estado | Zustand |
 | i18n | i18next + react-i18next |
-| Video | FFmpeg.wasm (@ffmpeg/ffmpeg) |
+| Video | FFmpeg nativo (ffmpeg-static + fluent-ffmpeg) |
 | Fotos | Canvas API (navegador) |
 | Iconos | Lucide React |
 | Actualizaciones | electron-updater + GitHub Releases |
@@ -82,7 +82,7 @@ npm run build:win
 ## 📋 Requisitos del Sistema
 
 - **Windows**: 10/11 (64-bit)
-- **RAM**: 4 GB mínimo (8 GB recomendado para video)
+- **RAM**: 8 GB mínimo (16 GB recomendado para video 4K o proyectos largos)
 - **Espacio**: 500 MB para la app + espacio para tus proyectos
 - **GPU**: Cualquier GPU moderna (aceleración por hardware opcional)
 
@@ -225,7 +225,7 @@ MIT License - ver [LICENSE](LICENSE) para detalles.
 
 - **Electron** - Framework de apps de escritorio
 - **React** - Biblioteca de UI
-- **FFmpeg.wasm** - Procesamiento de video en el navegador
+- **FFmpeg nativo** - Procesamiento de video local en el proceso principal
 - **Tailwind CSS** - Framework de estilos
 - **Framer Motion** - Animaciones
 - **Zustand** - Gestión de estado simple

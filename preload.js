@@ -15,7 +15,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readFile: (filePath) => ipcRenderer.invoke('fs:read-file', filePath),
   writeFile: (filePath, data, encoding) => ipcRenderer.invoke('fs:write-file', filePath, data, encoding),
   fileExists: (filePath) => ipcRenderer.invoke('fs:exists', filePath),
-  getFfmpegCore: () => ipcRenderer.invoke('ffmpeg:get-core'),
   exportVideo: (exportData, outputPath) => ipcRenderer.invoke('video:export', exportData, outputPath),
   onVideoExportProgress: (callback) => {
     ipcRenderer.on('video:export-progress', (event, progress) => callback(progress));

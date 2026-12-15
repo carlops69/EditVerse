@@ -18,11 +18,6 @@
       "from": "assets",
       "to": "assets",
       "filter": ["**/*"]
-    },
-    {
-      "from": "node_modules/@ffmpeg/core/dist/esm",
-      "to": "ffmpeg-core",
-      "filter": ["ffmpeg-core.js", "ffmpeg-core.wasm"]
     }
   ],
   "win": {
