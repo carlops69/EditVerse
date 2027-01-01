@@ -248,6 +248,7 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
   const preset = exportData?.preset || {};
   const tracks = exportData?.tracks || [];
   const textElements = exportData?.textElements || [];
+  const transitionsIn = exportData?.transitions || [];
   console.log('[video:export] clips:', clips.length, 'audioClips:', audioClips.length, 'preset:', preset.name || '-', 'out:', outputPath);
   if ((!clips.length && !audioClips.length) || !outputPath) {
     return { success: false, error: 'No hay clips para exportar o falta la ruta de salida' };
@@ -304,6 +305,7 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
 
   const isGif = preset.codec === 'gif';
   let textDropped = false;
+  let usedTransition = false;
   const videoTracks = tracks.filter((t) => t.type === 'video');
   const audioTracks = tracks.filter((t) => t.type === 'audio');
   const effVolVideo = (clip) => {
@@ -329,6 +331,23 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
     return parts.length ? ',' + parts.join(',') : '';
   };
 
+  // Expresión ffmpeg (if anidados) que interpola linealmente los keyframes de
+  // una propiedad. T = variable de tiempo de la expresión (t o in/FPS).
+  const kfExpr = (kfs, prop, getter, T) => {
+    const list = (kfs || []).filter((k) => k.property === prop).slice().sort((a, b) => a.time - b.time);
+    if (!list.length) return null;
+    const v = list.map((k) => ({ t: Number(k.time) || 0, val: Number(getter(k.value)) || 0 }));
+    if (v.length === 1) return String(v[0].val);
+    let expr = String(v[v.length - 1].val);
+    for (let i = v.length - 2; i >= 0; i--) {
+      const a = v[i], b = v[i + 1];
+      const span = b.t - a.t || 1e-6;
+      const lerp = `${a.val}+(${b.val}-${a.val})*((${T}-${a.t})/${span})`;
+      expr = `if(lt(${T},${b.t}),${lerp},${expr})`;
+    }
+    return `if(lt(${T},${v[0].t}),${v[0].val},${expr})`;
+  };
+
   const buildFilters = (withAudio) => {
     const parts = [];
     const vlabels = [];
@@ -338,8 +357,14 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
       let f = `[${i}:v]`;
       f += e > s ? `trim=start=${s}:end=${e},setpts=PTS-STARTPTS` : 'setpts=PTS-STARTPTS';
       if (clip.speed && clip.speed !== 1) f += `,setpts=${1 / clip.speed}*PTS`;
+      const kfs = clip.keyframes || [];
+      const kfRot = kfExpr(kfs, 'rotation', (v) => v, 't');
+      const kfScale = kfExpr(kfs, 'scale', (v) => v, `(in/${FPS})`);
+      const kfX = kfExpr(kfs, 'position', (v) => (v && typeof v === 'object' ? v.x : 0), `(in/${FPS})`);
+      const kfY = kfExpr(kfs, 'position', (v) => (v && typeof v === 'object' ? v.y : 0), `(in/${FPS})`);
       const tr = [];
-      if (clip.rotation) tr.push(`rotate=${clip.rotation * Math.PI / 180}`);
+      if (kfRot) tr.push(`rotate=a='(${kfRot})*PI/180'`);
+      else if (clip.rotation) tr.push(`rotate=${clip.rotation * Math.PI / 180}`);
       if (clip.flipH) tr.push('hflip');
       if (clip.flipV) tr.push('vflip');
       if (tr.length) f += ',' + tr.join(',');
@@ -348,29 +373,119 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
       const scY = clip.transform?.scaleY || 1;
       const offX = Math.round(clip.transform?.x || 0);
       const offY = Math.round(clip.transform?.y || 0);
+      const isLayer = (clip.track || 0) > 0;
       if (scX !== 1 || scY !== 1 || offX || offY) {
-        f += `,fps=${FPS},scale='trunc(iw*${scX}/2)*2':'trunc(ih*${scY}/2)*2',pad=${W}:${H}:(ow-iw)/2+${offX}:(oh-ih)/2+${offY},setsar=1,format=yuv420p[v${i}]`;
+        if (isLayer) {
+          // Capa: el relleno del pad tiene que ser transparente (si no, tapa la base)
+          f += `,fps=${FPS},scale='trunc(iw*${scX}/2)*2':'trunc(ih*${scY}/2)*2',format=yuva420p,pad=${W}:${H}:(ow-iw)/2+${offX}:(oh-ih)/2+${offY}:color=black@0,setsar=1`;
+        } else {
+          f += `,fps=${FPS},scale='trunc(iw*${scX}/2)*2':'trunc(ih*${scY}/2)*2',pad=${W}:${H}:(ow-iw)/2+${offX}:(oh-ih)/2+${offY},setsar=1,format=yuv420p`;
+        }
+      } else if (isLayer) {
+        f += `,fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuva420p`;
       } else {
-        f += `,fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v${i}]`;
+        f += `,fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p`;
       }
-      parts.push(f);
-      vlabels.push(`[v${i}]`);
+      // Keyframes de escala/posición: zoompan con expresiones por fotograma
+      // (la escala del keyframe multiplica y la posición desplaza el centro).
+      if (kfScale || kfX || kfY) {
+        f += `,zoompan=z='${kfScale || '1'}':x='iw/2-(iw/zoom/2)+(${kfX || '0'})':y='ih/2-(ih/zoom/2)+(${kfY || '0'})':d=1:s=${W}x${H}:fps=${FPS}`;
+      }
+      // Capas superiores (V2+): se componen con overlay sobre la pista base.
+      // Van con alfa (opacidad del clip) y desplazadas a su startTime.
+      if (isLayer) {
+        // Croma (pantalla verde): colorkey antes de componer la capa.
+        const ck = clip.chromaKey;
+        if (ck && ck.enabled) {
+          const col = String(ck.color || '#00ff00').replace('#', '0x');
+          const sim = Math.max(0.01, Math.min(1, Number(ck.similarity ?? 0.1)));
+          const blend = Math.max(0, Math.min(1, Number(ck.blend ?? 0.1)));
+          f += `,colorkey=${col}:${sim}:${blend}`;
+        }
+        f += `,colorchannelmixer=aa=${clip.opacity ?? 1},setpts=PTS+${(clip.startTime || 0)}/TB`;
+        f += `[l${i}]`;
+        parts.push(f);
+      } else {
+        f += `[v${i}]`;
+        parts.push(f);
+        vlabels.push(`[v${i}]`);
+      }
     });
-    parts.push(exportClips.length > 1 ? `${vlabels.join('')}concat=n=${exportClips.length}:v=1:a=0[vc]` : '[v0]null[vc]');
+    // Transiciones: si el clip tiene una transición (con el clip anterior),
+    // se encadena con xfade en vez de concat. offset = punto de la línea de
+    // tiempo (acumulada) donde arranca la mezcla, según la alineación.
+    const durOf = (clip) => {
+      const s = clip.inPoint ?? clip.startTime ?? 0;
+      const e = clip.outPoint ?? clip.endTime ?? s;
+      return Math.max(0.05, Math.max(0, e - s) / (clip.speed || 1));
+    };
+    const XFADE = { crossfade: 'fade', dip: 'fadeblack', wipe: 'wipeleft', slide: 'slideleft', zoom: 'zoomin' };
+    const trByClip = new Map(transitionsIn.map(([id, t]) => [id, t]));
+    // Duración de la mezcla en cada frontera i (entre clip i-1 e i). La usan
+    // tanto el vídeo (xfade) como el audio (acrossfade) para no desfasarse.
+    const trDur = new Array(exportClips.length).fill(0);
+    let vTotal = 0;
+    // Cadena base: solo los clips de la pista 0 (los de arriba van con overlay).
+    const baseIdx = [];
+    const layerIdx = [];
+    exportClips.forEach((c, i) => (((c.track || 0) > 0 ? layerIdx : baseIdx).push(i)));
+    const chainIdx = layerIdx.length ? baseIdx : exportClips.map((_, i) => i);
+    if (chainIdx.length === 1) {
+      vTotal = durOf(exportClips[chainIdx[0]]);
+      parts.push(`[v${chainIdx[0]}]null[vc]`);
+    } else if (chainIdx.length > 1) {
+      let vCur = `v${chainIdx[0]}`;
+      let vLen = durOf(exportClips[chainIdx[0]]);
+      for (let k = 1; k < chainIdx.length; k++) {
+        const i = chainIdx[k];
+        const clip = exportClips[i];
+        const t = trByClip.get(clip.id);
+        const kind = t && t.type && t.type !== 'none' ? XFADE[t.type] : null;
+        const d = kind ? Math.min(t.duration || 0, vLen * 0.9, durOf(clip) * 0.9) : 0;
+        if (kind && d > 0.05) {
+          // La mezcla ocupa la cola del clip anterior y la cabeza del nuevo
+          // (xfade necesita fotogramas de ambos durante toda la transición,
+          // así que no puede empezar cuando el primero ya se acabó).
+          const offset = Math.max(0, vLen - d);
+          const lab = `xt${i}`;
+          parts.push(`[${vCur}][v${i}]xfade=transition=${kind}:duration=${d.toFixed(3)}:offset=${offset.toFixed(3)}[${lab}]`);
+          vLen = offset + durOf(clip);
+          vCur = lab;
+          usedTransition = true;
+          trDur[i] = d;
+        } else {
+          const lab = `cc${i}`;
+          parts.push(`[${vCur}][v${i}]concat=n=2:v=1:a=0[${lab}]`);
+          vLen += durOf(clip);
+          vCur = lab;
+        }
+      }
+      vTotal = vLen;
+      parts.push(`[${vCur}]null[vc]`);
+    }
+    // Capas superiores (V2+): overlay encima de la base, cada una en su tramo.
     let curLabel = 'vc';
+    layerIdx.forEach((i) => {
+      const clip = exportClips[i];
+      const st = Math.max(0, clip.startTime || 0);
+      const en = st + durOf(clip);
+      const lab = `ov${i}`;
+      parts.push(`[${curLabel}][l${i}]overlay=0:0:enable='between(t,${st.toFixed(3)},${en.toFixed(3)})'[${lab}]`);
+      curLabel = lab;
+    });
     const fontFile = ['C:/Windows/Fonts/arial.ttf', 'C:/Windows/Fonts/segoeui.ttf', 'C:/Windows/Fonts/verdana.ttf', 'C:/Windows/Fonts/tahoma.ttf'].find((f) => fs.existsSync(f));
     if (fontFile && textElements.some((el) => el.text)) {
       textElements.filter((el) => el.text).forEach((el, ti) => {
-        // Escape para drawtext vía fluent-ffmpeg (probado): entre comillas,
-        // el apóstrofo ASCII se sustituye por ’ (mismo glifo, sin romper el
-        // grafo) y % se duplica. Ojo: un ":" dentro del texto lo corta a
-        // partir de ahí en el export (la preview sí muestra el texto entero).
-        const esc = String(el.text).replace(/\\/g, '\\\\').replace(/'/g, '’').replace(/%/g, '%%');
+        // Escape para drawtext (probado con la ffmpeg de la app): entre comillas,
+        // el apóstrofo ASCII se sustituye por ’ (mismo glifo) y ":" se escapa con
+        // barra invertida. Con expansion=none el "%" y las llaves se dibujan
+        // literales (antes ":" cortaba el texto y "%" hacía que no se dibujara nada).
+        const esc = String(el.text).replace(/\\/g, '\\\\').replace(/'/g, '’').replace(/:/g, '\\:');
         const col = String(el.color || '#ffffff').replace('#', '0x');
         // x/y en la preview son el CENTRO del texto (% del monitor): al
         // exportar hay que centrar igual (w*p - text_w/2), no anclar la
         // esquina. ?? conserva el 0 del borde (con || caía al 50/85 por defecto).
-        parts.push(`[${curLabel}]drawtext=fontfile='${fontFile}':text='${esc}':fontcolor=${col}:fontsize=${Math.round(((el.size || 28) * H) / 720)}:x='w*${(el.x ?? 50) / 100}-text_w/2':y='h*${(el.y ?? 85) / 100}-text_h/2':alpha=${el.opacity ?? 1}:enable='between(t,${el.start || 0},${el.end || 0})'[vt${ti}]`);
+        parts.push(`[${curLabel}]drawtext=fontfile='${fontFile}':text='${esc}':fontcolor=${col}:fontsize=${Math.round(((el.size || 28) * H) / 720)}:x='w*${(el.x ?? 50) / 100}-text_w/2':y='h*${(el.y ?? 85) / 100}-text_h/2':alpha=${el.opacity ?? 1}:enable='between(t,${el.start || 0},${el.end || 0})':expansion=none[vt${ti}]`);
         curLabel = `vt${ti}`;
       });
     } else if (textElements.some((el) => el.text)) {
@@ -383,15 +498,26 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
     }
 
     const alabels = [];
+    const clipALabels = []; // audio de los clips de vídeo, en secuencia (concat), no mezclados
     if (withAudio && !isGif) {
       exportClips.forEach((clip, i) => {
         const s = clip.inPoint ?? 0;
         const e = clip.outPoint ?? clip.duration ?? 0;
         let f = `[${i}:a]`;
         if (e > s) f += `atrim=start=${s}:end=${e},`;
-        f += `asetpts=PTS-STARTPTS,aresample=48000,volume=${effVolVideo(clip)}[a${i}]`;
+        f += `asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo`;
+        // Misma velocidad que el vídeo (setpts=1/speed): si no, el audio del
+        // clip dura distinto y todo lo que viene detrás se desfasa.
+        const sp = clip.speed || 1;
+        if (sp !== 1) {
+          let rest = sp;
+          while (rest > 2) { f += ',atempo=2'; rest /= 2; }
+          while (rest < 0.5) { f += ',atempo=0.5'; rest *= 2; }
+          f += `,atempo=${rest.toFixed(4)}`;
+        }
+        f += `,volume=${effVolVideo(clip)}[a${i}]`;
         parts.push(f);
-        alabels.push(`[a${i}]`);
+        clipALabels.push(`[a${i}]`);
       });
       audioClips.forEach((clip, j) => {
         const idx = exportClips.length + j;
@@ -403,14 +529,64 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
         f += `asetpts=PTS-STARTPTS`;
         if (clip.fadeIn > 0) f += `,afade=t=in:st=0:d=${clip.fadeIn}`;
         if (clip.fadeOut > 0) f += `,afade=t=out:st=${Math.max(0, (e - s) - clip.fadeOut)}:d=${clip.fadeOut}`;
-        f += `,aresample=48000,adelay=${delay}|${delay},volume=${effVolAudio(clip)}[aa${j}]`;
+        f += `,aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,adelay=${delay}|${delay},volume=${effVolAudio(clip)}[aa${j}]`;
         parts.push(f);
         alabels.push(`[aa${j}]`);
       });
-      if (alabels.length === 1) parts.push(`${alabels[0]}anull[outa]`);
-      else if (alabels.length > 1) parts.push(`${alabels.join('')}amix=inputs=${alabels.length}:duration=longest:normalize=0[outa]`);
+      // El audio de los clips de vídeo va seguido (concat), no mezclado: dos
+      // clips seguidos son 8 s de audio, no 4. Encima se mezclan las pistas
+      // de audio sueltas (A1, A2…).
+      const mixLabels = [];
+      const baseAIdx = chainIdx;
+      if (baseAIdx.length === 1) {
+        parts.push(`[a${baseAIdx[0]}]anull[va]`);
+        mixLabels.push('[va]');
+      } else if (baseAIdx.length > 1) {
+        // Encadenar el audio igual que el vídeo: con acrossfade (misma d que
+        // el xfade) donde hay transición y concat donde no, para que el audio
+        // no se desfase respecto al vídeo encogido.
+        let aCur = `a${baseAIdx[0]}`;
+        for (let k = 1; k < baseAIdx.length; k++) {
+          const i = baseAIdx[k];
+          const d = trDur[i] || 0;
+          if (d > 0.05) {
+            const lab = `afx${i}`;
+            parts.push(`[${aCur}][a${i}]acrossfade=d=${d.toFixed(3)}:c1=tri:c2=tri[${lab}]`);
+            aCur = lab;
+          } else {
+            const lab = `acc${i}`;
+            parts.push(`[${aCur}][a${i}]concat=n=2:v=0:a=1[${lab}]`);
+            aCur = lab;
+          }
+        }
+        parts.push(`[${aCur}]anull[va]`);
+        mixLabels.push('[va]');
+      }
+      // Audio de las capas superiores: a su startTime, mezclado encima.
+      layerIdx.forEach((i) => {
+        const st = Math.max(0, exportClips[i].startTime || 0);
+        const lab = `al${i}`;
+        parts.push(`[a${i}]adelay=${Math.round(st * 1000)}|${Math.round(st * 1000)}[${lab}]`);
+        mixLabels.push(`[${lab}]`);
+      });
+      // Ducking: si hay pistas de audio sueltas (música) y voz de los clips,
+      // la música baja sola cuando entra la voz (sidechaincompress).
+      const voiceLabels = mixLabels.slice();
+      const musicLabels = alabels.slice();
+      if (musicLabels.length > 0 && voiceLabels.length > 0) {
+        parts.push(musicLabels.length === 1 ? `${musicLabels[0]}anull[mvoice]` : `${musicLabels.join('')}amix=inputs=${musicLabels.length}:duration=longest:normalize=0[mvoice]`);
+        parts.push(voiceLabels.length === 1 ? `${voiceLabels[0]}anull[vvoice0]` : `${voiceLabels.join('')}amix=inputs=${voiceLabels.length}:duration=longest:normalize=0[vvoice0]`);
+        // La voz se usa dos veces (sidechain y mezcla final): asplit.
+        parts.push('[vvoice0]asplit=2[vvsc][vvmix]');
+        parts.push('[mvoice][vvsc]sidechaincompress=threshold=0.05:ratio=8:attack=10:release=200[mduck]');
+        parts.push('[vvmix][mduck]amix=inputs=2:duration=longest:normalize=0[outa]');
+      } else {
+        mixLabels.push(...alabels);
+        if (mixLabels.length === 1) parts.push(`${mixLabels[0]}anull[outa]`);
+        else if (mixLabels.length > 1) parts.push(`${mixLabels.join('')}amix=inputs=${mixLabels.length}:duration=longest:normalize=0[outa]`);
+      }
     }
-    return { filter: parts.join(';'), hasAudio: alabels.length > 0 };
+    return { filter: parts.join(';'), hasAudio: alabels.length > 0 || clipALabels.length > 0, usedTransition, vTotal };
   };
 
   // Duración total estimada del export para el % (con complexFilter,
@@ -426,7 +602,7 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
   };
 
   const runOnce = (withAudio) => new Promise((resolve, reject) => {
-    const { filter, hasAudio } = buildFilters(withAudio);
+    const { filter, hasAudio, usedTransition, vTotal } = buildFilters(withAudio);
     const cmd = ffmpeg();
     videoInputs.forEach((p) => cmd.input(p));
     audioInputs.forEach((p) => cmd.input(p));
@@ -436,6 +612,9 @@ ipcMain.handle('video:export', async (event, exportData, outputPath) => {
     } else {
       if (withAudio && hasAudio) opts.push('-map', '[outa]', ...acodec);
       opts.push(...vcodec, '-b:v', `${preset.bitrate || 8000}k`, '-preset', 'veryfast', '-crf', '23', '-movflags', '+faststart');
+      // Con transiciones el vídeo dura menos: se corta a su largo exacto.
+      // (Nada de -shortest: recortaría el vídeo si el audio fuese más corto.)
+      if (usedTransition && vTotal > 0) opts.push('-t', vTotal.toFixed(3));
     }
     cmd
       .complexFilter(filter)

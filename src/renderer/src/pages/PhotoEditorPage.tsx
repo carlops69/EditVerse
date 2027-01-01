@@ -222,6 +222,7 @@ export function PhotoEditorPage() {
   const storeSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const storeSyncPendingRef = useRef<{ pid: string; canvas: HTMLCanvasElement } | null>(null);
   const redrawFnRef = useRef<any>(null);
+  const noSelectionRef = useRef(false); // true mientras se captura: el recuadro de selección no se hornea
   const restoreTokenRef = useRef(0);
   const zoomRafRef = useRef(0);
   const lastFitProjectRef = useRef<string | null>(null);
@@ -620,8 +621,8 @@ export function PhotoEditorPage() {
       }
       ctx.globalAlpha = 1;
       
-      // Resaltado si seleccionado
-      if (textEl.id === selectedTextId) {
+      // Resaltado si seleccionado (nunca en capturas: ver noSelectionRef)
+      if (textEl.id === selectedTextId && !noSelectionRef.current) {
         const metrics = ctx.measureText(textEl.text);
         ctx.strokeStyle = '#0ea5e9';
         ctx.lineWidth = 2;
@@ -640,6 +641,33 @@ export function PhotoEditorPage() {
 
   }, [activeFilter, filterIntensity, adjustments, drawPaths, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, fineAngle]);
   redrawFnRef.current = redrawCanvas;
+
+  // Capturas limpias: repintan sin el recuadro de selección, capturan y
+  // restauran el resaltado. Así no se hornea en store, historial, export ni
+  // en el proyecto guardado.
+  const cleanSnapshotCanvas = (ov?: any) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    let copy: HTMLCanvasElement | null = null;
+    noSelectionRef.current = true;
+    try {
+      redrawFnRef.current?.(ov);
+      copy = document.createElement('canvas');
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      copy.getContext('2d')!.drawImage(canvas, 0, 0);
+    } finally {
+      // Pase lo que pase, el resaltado de selección vuelve (si no, se
+      // quedaría oculto para siempre).
+      noSelectionRef.current = false;
+      redrawFnRef.current?.(ov);
+    }
+    return copy;
+  };
+  const cleanDataUrl = (mime = 'image/png', quality?: number, ov?: any) => {
+    const copy = cleanSnapshotCanvas(ov);
+    return copy ? copy.toDataURL(mime, quality) : '';
+  };
 
   // Vuelca el compuesto capturado al store (con debounce desde saveToHistory).
   // La foto se captura al programar (copia del canvas), nunca al disparar el
@@ -709,11 +737,8 @@ export function PhotoEditorPage() {
     if (currentPhotoProject) {
       // Si había un volcado pendiente de OTRO proyecto, se aplica ya (no se pierde ni se mezcla)
       if (storeSyncPendingRef.current && storeSyncPendingRef.current.pid !== currentPhotoProject.id) flushStoreSync();
-      const copy = document.createElement('canvas');
-      copy.width = canvasRef.current.width;
-      copy.height = canvasRef.current.height;
-      copy.getContext('2d')!.drawImage(canvasRef.current, 0, 0);
-      storeSyncPendingRef.current = { pid: currentPhotoProject.id, canvas: copy };
+      const copy = cleanSnapshotCanvas({ ...merged, fineAngle: fine, currentPath: [] });
+      if (copy) storeSyncPendingRef.current = { pid: currentPhotoProject.id, canvas: copy };
       if (storeSyncTimerRef.current) clearTimeout(storeSyncTimerRef.current);
       storeSyncTimerRef.current = setTimeout(() => flushStoreSync(), 200);
     }
@@ -775,7 +800,13 @@ export function PhotoEditorPage() {
       // Sincronizar el store con el estado restaurado (imagen y dimensiones)
       if (currentPhotoProject) {
         updatePhotoProject(currentPhotoProject.id, {
-          imageData: canvasRef.current.toDataURL('image/png'),
+          imageData: cleanDataUrl('image/png', undefined, {
+            drawPaths: entry.drawPaths ?? [],
+            textElements: entry.textElements ?? [],
+            stickers: entry.stickers ?? [],
+            fineAngle: entry.fineAngle ?? 0,
+            currentPath: [],
+          }),
           width: canvasRef.current.width,
           height: canvasRef.current.height,
         });
@@ -1191,7 +1222,7 @@ export function PhotoEditorPage() {
     if (!canvasRef.current || !currentPhotoProject) return;
     
     try {
-      const dataUrl = canvasRef.current.toDataURL('image/png');
+      const dataUrl = cleanDataUrl('image/png');
       
       if (electronAPI) {
         const result = await electronAPI.saveFile({
@@ -1224,8 +1255,6 @@ export function PhotoEditorPage() {
     if (!canvasRef.current) return;
     
     try {
-      const dataUrl = canvasRef.current.toDataURL('image/png');
-      
       if (electronAPI) {
         const result = await electronAPI.saveFile({
           title: 'Exportar imagen',
@@ -1243,13 +1272,7 @@ export function PhotoEditorPage() {
           if (format === 'jpg' || format === 'jpeg') mimeType = 'image/jpeg';
           if (format === 'webp') mimeType = 'image/webp';
           
-          const exportCanvas = document.createElement('canvas');
-          exportCanvas.width = canvasRef.current.width;
-          exportCanvas.height = canvasRef.current.height;
-          const exportCtx = exportCanvas.getContext('2d')!;
-          exportCtx.drawImage(canvasRef.current, 0, 0);
-          
-          const exportDataUrl = exportCanvas.toDataURL(mimeType, 0.95);
+          const exportDataUrl = cleanDataUrl(mimeType, 0.95);
           const base64 = exportDataUrl.split(',')[1];
           
           await electronAPI.writeFile(result.filePath, base64, 'base64');

@@ -48,6 +48,7 @@ interface VideoClip {
   transform: { x: number; y: number; scaleX: number; scaleY: number };
   colorGrade?: { brightness: number; contrast: number; saturation: number; temperature: number; tint: number; vibrance?: number; sharpen?: number; lut?: string };
   keyframes?: KeyframeData[];
+  chromaKey?: { enabled: boolean; color?: string; similarity?: number; blend?: number };
 }
 
 interface KeyframeData {
@@ -128,6 +129,29 @@ const EXPORT_PRESETS: ExportPreset[] = [
   { id: 'custom', name: 'Personalizado', platform: 'Custom', width: 1920, height: 1080, fps: 30, bitrate: 15000, codec: 'h264', audioBitrate: 320, description: 'Configuración manual' },
 ];
 
+// ===== KEYFRAMES =====
+// Los keyframes usan el tipo KeyframeData (property/time relativo al inicio del
+// clip/value). Interpolación lineal entre keyframes y clamp fuera de rango.
+function kfLerpValue(a: any, b: any, k: number) {
+  if (typeof a === 'number' && typeof b === 'number') return a + (b - a) * k;
+  const ax = Number(a?.x) || 0, ay = Number(a?.y) || 0, bx = Number(b?.x) || 0, by = Number(b?.y) || 0;
+  return { x: ax + (bx - ax) * k, y: ay + (by - ay) * k };
+}
+function kfAt(kfs: KeyframeData[] | undefined, property: KeyframeData['property'], rel: number, fallback: any) {
+  const list = (kfs || []).filter((k) => k.property === property).slice().sort((a, b) => a.time - b.time);
+  if (!list.length) return fallback;
+  if (rel <= list[0].time) return list[0].value;
+  if (rel >= list[list.length - 1].time) return list[list.length - 1].value;
+  for (let i = 1; i < list.length; i++) {
+    if (rel <= list[i].time) {
+      const a = list[i - 1], b = list[i];
+      const k = (rel - a.time) / Math.max(1e-6, b.time - a.time);
+      return kfLerpValue(a.value, b.value, k);
+    }
+  }
+  return fallback;
+}
+
 const TRANSITION_TYPES = [
   { id: 'crossfade', name: 'Fundido cruzado', icon: '☰' },
   { id: 'slide', name: 'Deslizar', icon: '→' },
@@ -180,6 +204,7 @@ export function VideoEditorPage() {
   const audioClipsRef = useRef(audioClips);
   audioClipsRef.current = audioClips;
   const [transitions, setTransitions] = useState<Map<string, Transition>>(new Map());
+  const transitionsSavedRef = useRef<string>('[]');
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string>('v1');
@@ -261,6 +286,21 @@ export function VideoEditorPage() {
     return Math.max(maxEnd, 30);
   }, [clips, audioClips, textElementsV]);
 
+  // Reparto de los textos en filas para que no se solapen en la lane:
+  // cada texto va a la primera fila que esté libre en su inicio.
+  const textRows = useMemo(() => {
+    const sorted = [...textElementsV].sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+    const rowEnds: number[] = [];
+    const rowOf = new Map<string, number>();
+    for (const t of sorted) {
+      let r = rowEnds.findIndex((end) => end <= t.start + 1e-6);
+      if (r === -1) { r = rowEnds.length; rowEnds.push(t.end); }
+      else rowEnds[r] = t.end;
+      rowOf.set(t.id, r);
+    }
+    return { rowOf, count: Math.max(1, rowEnds.length) };
+  }, [textElementsV]);
+
   const selectedClip = useMemo(() => 
     clips.find(c => c.id === selectedClipId) || 
     audioClips.find(c => c.id === selectedClipId) || 
@@ -306,9 +346,90 @@ export function VideoEditorPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioClips, tracks, timelinePosition, selectedClipId]);
 
+  // Transición activa en el playhead para el monitor: A = clip que sale
+  // (anterior, pegado), B = clip que entra. p = 0..1 dentro de la ventana.
+  const transitionPreview = useMemo(() => {
+    const vis = clips.filter((c) => videoTrackOf(c)?.visible !== false);
+    for (const b of vis) {
+      const tr = transitions.get(b.id);
+      if (!tr || tr.type === 'none' || !(tr.duration > 0)) continue;
+      // Clip anterior: el que termina más cerca antes de que empiece B (el
+      // export los encadena en orden aunque haya hueco, así que no se exige
+      // que estén pegados).
+      const a = vis
+        .filter((c) => c.id !== b.id && c.startTime < b.startTime && c.endTime <= b.startTime + 0.05)
+        .sort((x, y) => y.endTime - x.endTime)[0];
+      if (!a) continue;
+      // Mismo tope que el export: la mezcla no puede comerse los clips.
+      const d = Math.min(tr.duration, (a.endTime - a.startTime) * 0.9, (b.endTime - b.startTime) * 0.9);
+      if (!(d > 0.05)) continue;
+      // Igual que el export (xfade): la mezcla ocupa la cola del clip que sale
+      // y la cabeza del que entra, terminando justo en el corte.
+      const w0 = b.startTime - d;
+      const w1 = b.startTime;
+      if (timelinePosition >= w0 && timelinePosition < w1) {
+        return { a, b, p: (timelinePosition - w0) / d, type: tr.type, mainIsB: false, w0 };
+      }
+    }
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clips, tracks, transitions, timelinePosition]);
+
+  // Capa superior visible en el playhead (pista de vídeo 1 o más = V2, V3…)
+  const previewOverlayClip = useMemo(() => {
+    const top = clips
+      .filter((c) => (c.track || 0) > 0 && videoTrackOf(c)?.visible !== false && timelinePosition >= c.startTime && timelinePosition < c.endTime)
+      .sort((a, b) => (b.track || 0) - (a.track || 0))[0];
+    return top || null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clips, tracks, timelinePosition]);
+  const layerVideoRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const v = layerVideoRef.current;
+    if (!v || !previewOverlayClip) return;
+    const t = mediaTimeFor(timelinePositionRef.current, previewOverlayClip);
+    if (Math.abs(v.currentTime - t) > 0.12) v.currentTime = t;
+    v.playbackRate = previewOverlayClip.speed || 1;
+    if (isPlaying) v.play().catch(() => {});
+    else v.pause();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewOverlayClip?.id, isPlaying, previewOverlayClip ? timelinePosition : 0]);
+
+  const overlayVideoRef = useRef<HTMLVideoElement>(null);
+
+  // El vídeo superpuesto de la transición se coloca en su tiempo al entrar.
+  useEffect(() => {
+    const v = overlayVideoRef.current;
+    if (!v || !transitionPreview) return;
+    const clip = transitionPreview.mainIsB ? transitionPreview.a : transitionPreview.b;
+    // El clip que entra (B) aún no ha empezado según el timeline (pos < startTime),
+    // así que su tiempo se calcula desde el arranque de la mezcla, no con
+    // mediaTimeFor (que lo dejaría congelado en su primer fotograma).
+    const pos = timelinePositionRef.current;
+    const t = transitionPreview.mainIsB
+      ? mediaTimeFor(pos, clip)
+      : Math.max(clip.inPoint ?? 0, Math.min(clip.outPoint ?? clip.duration ?? 0, (clip.inPoint ?? 0) + (pos - transitionPreview.w0) * (clip.speed || 1)));
+    if (Math.abs(v.currentTime - t) > 0.12) v.currentTime = t;
+    v.playbackRate = clip.speed || 1;
+    if (isPlaying) v.play().catch(() => {});
+    else v.pause();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transitionPreview?.a?.id, transitionPreview?.b?.id, transitionPreview?.mainIsB, isPlaying, transitionPreview ? timelinePosition : 0]);
+
   const previewFilter = previewClip?.colorGrade
     ? `brightness(${1 + (previewClip.colorGrade.brightness || 0) / 100}) contrast(${(1 + (previewClip.colorGrade.contrast || 0) / 100) * (1 + (previewClip.colorGrade.sharpen || 0) / 250)}) saturate(${(1 + (previewClip.colorGrade.saturation || 0) / 100) * (1 + (previewClip.colorGrade.vibrance || 0) / 100)})${previewClip.colorGrade.temperature ? ` sepia(${Math.abs(previewClip.colorGrade.temperature) / 220}) hue-rotate(${previewClip.colorGrade.temperature > 0 ? -12 : 14}deg)` : ''}${previewClip.colorGrade.tint ? ` hue-rotate(${previewClip.colorGrade.tint * 0.15}deg)` : ''}`
     : undefined;
+
+  // Keyframes del clip visible en el monitor (tiempo relativo a su inicio)
+  const previewAnim = useMemo(() => {
+    if (!previewClip) return null;
+    if (!previewClip.keyframes?.length) return null;
+    const rel = timelinePosition - previewClip.startTime;
+    const pos = kfAt(previewClip.keyframes, 'position', rel, { x: previewClip.transform?.x || 0, y: previewClip.transform?.y || 0 });
+    const scale = kfAt(previewClip.keyframes, 'scale', rel, 1);
+    const rotation = kfAt(previewClip.keyframes, 'rotation', rel, previewClip.rotation || 0);
+    return { x: Number(pos?.x) || 0, y: Number(pos?.y) || 0, scale: Number(scale) || 1, rotation: Number(rotation) || 0 };
+  }, [previewClip, timelinePosition]);
 
   const audioGainAt = (pos: number, clip: AudioClip): number => {
     const track = audioTrackOf(clip);
@@ -398,12 +519,13 @@ export function VideoEditorPage() {
 
   // Hash del estado guardable (para el aviso de cierre sin guardar)
   const clipsHash = useCallback(
-    (cs: VideoClip[], as: AudioClip[], ts: TimelineTrack[], tx: VideoTextElement[]) =>
+    (cs: VideoClip[], as: AudioClip[], ts: TimelineTrack[], tx: VideoTextElement[], tr?: Map<string, Transition>) =>
       JSON.stringify({
         c: cs.map((c) => [c.id, c.startTime, c.endTime, c.inPoint, c.outPoint, c.speed, c.volume, c.muted, c.opacity, c.rotation, c.flipH, c.flipV, c.transform, c.colorGrade]),
         a: as.map((c) => [c.id, c.startTime, c.endTime, c.inPoint, c.outPoint, c.volume, c.muted, c.fadeIn, c.fadeOut]),
         t: ts.map((x) => [x.id, x.visible, x.locked, x.volume]),
         x: tx.map((x) => [x.id, x.text, x.start, x.end, x.x, x.y, x.size, x.color, x.opacity]),
+        r: tr ? Array.from(tr.entries()) : [],
       }),
     []
   );
@@ -418,6 +540,10 @@ export function VideoEditorPage() {
       setClips(normalizedClips);
       setAudioClips(currentVideoProject.audioClips || []);
       setTracks(currentVideoProject.tracks || tracks);
+      // Transiciones guardadas en el proyecto (pares [clipId, Transition])
+      const savedTr = ((currentVideoProject as any).transitions || []) as [string, Transition][];
+      transitionsSavedRef.current = JSON.stringify(savedTr);
+      setTransitions(new Map(savedTr));
       // Normalizar textos de proyectos viejos al cargar: color no-hex, size u
       // opacity ausentes rompían el picker del inspector y el export.
       setTextElementsV((currentVideoProject.textElements || []).map((t) => ({
@@ -434,7 +560,8 @@ export function VideoEditorPage() {
           normalizedClips,
           currentVideoProject.audioClips || [],
           currentVideoProject.tracks || tracks,
-          currentVideoProject.textElements || []
+          currentVideoProject.textElements || [],
+          new Map(savedTr)
         );
       }
       if (currentVideoProject.videoClips?.[0]) {
@@ -500,24 +627,27 @@ export function VideoEditorPage() {
     }
     // Si el store ya tiene estas mismas referencias, no volver a escribir:
     // escribir crea un proyecto nuevo y dispararía el efecto de carga en bucle.
-    if (project.videoClips === clips && project.audioClips === audioClips && project.tracks === tracks && project.textElements === textElementsV) {
+    const trJson = JSON.stringify(Array.from(transitions.entries()));
+    if (project.videoClips === clips && project.audioClips === audioClips && project.tracks === tracks && project.textElements === textElementsV && transitionsSavedRef.current === trJson) {
       return;
     }
+    transitionsSavedRef.current = trJson;
     updateVideoProject(project.id, {
       videoClips: clips,
       audioClips: audioClips,
       tracks,
-      textElements: textElementsV
+      textElements: textElementsV,
+      transitions: JSON.parse(trJson)
     });
-  }, [clips, audioClips, tracks, textElementsV, updateVideoProject]);
+  }, [clips, audioClips, tracks, textElementsV, transitions, updateVideoProject]);
 
   // Aviso de cambios sin guardar frente al baseline guardado/cargado
   useEffect(() => {
     if (!currentVideoProject) return;
     if (savedHashPidRef.current !== currentVideoProject.id) return;
-    const h = clipsHash(clips, audioClips, tracks, textElementsV);
+    const h = clipsHash(clips, audioClips, tracks, textElementsV, transitions);
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: h !== savedHashRef.current }));
-  }, [clips, audioClips, tracks, textElementsV, clipsHash, currentVideoProject]);
+  }, [clips, audioClips, tracks, textElementsV, transitions, clipsHash, currentVideoProject]);
 
   // Base de reproducción: el bucle rAF calcula la posición desde aquí y los
   // seeks la actualizan, así saltar durante la reproducción se respeta.
@@ -589,7 +719,18 @@ export function VideoEditorPage() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const code = eventCode(e);
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      // Con el foco en un campo de texto no se disparan los atajos simples,
+      // pero Ctrl+S / Ctrl+E siguen funcionando (guardar / exportar).
+      const tgt = e.target;
+      const isField = tgt instanceof HTMLInputElement || tgt instanceof HTMLTextAreaElement
+        || tgt instanceof HTMLSelectElement || (tgt instanceof HTMLElement && tgt.isContentEditable);
+      if (isField) {
+        if (e.ctrlKey || e.metaKey) {
+          if (code === 'KeyS') { e.preventDefault(); saveProject(); }
+          else if (code === 'KeyE') { e.preventDefault(); setShowExportModal(true); }
+        }
+        return;
+      }
 
       // Atajos reprogramables (Ajustes > Atajos)
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -658,7 +799,7 @@ export function VideoEditorPage() {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTool, selectedClipId, isPlaying, selectedClip]);
+  }, [activeTool, selectedClipId, isPlaying, selectedClip, transitions]);
 
   // Zoom del timeline con Ctrl+rueda
   useEffect(() => {
@@ -813,6 +954,7 @@ export function VideoEditorPage() {
     if (clips.some((c) => c.id === selectedClipId) ? videoTrackOf(selectedClip as VideoClip)?.locked : audioTrackOf(selectedClip as AudioClip)?.locked) return;
     setClips(prev => prev.filter(c => c.id !== selectedClipId));
     setAudioClips(prev => prev.filter(c => c.id !== selectedClipId));
+    setTransitions(prev => { if (!prev.has(selectedClipId)) return prev; const n = new Map(prev); n.delete(selectedClipId); return n; });
     setSelectedClipId(null);
   };
 
@@ -836,6 +978,26 @@ export function VideoEditorPage() {
     if (!selectedClip) return;
     if (clips.some((c) => c.id === selectedClip.id)) updateClip(selectedClip.id, updates as Partial<VideoClip>);
     else updateAudioClip(selectedClip.id, updates as Partial<AudioClip>);
+  };
+
+  // Añade un keyframe de la propiedad elegida en la posición actual del
+  // playhead, con el valor que tiene ahora mismo el clip.
+  const [kfProp, setKfProp] = useState<'position' | 'scale' | 'rotation'>('scale');
+  const addKeyframeAtPlayhead = () => {
+    if (!selectedClipId || !(selectedClip as VideoClip | null) || !('transform' in (selectedClip as any))) return;
+    const c = selectedClip as VideoClip;
+    const rel = Math.max(0, timelinePosition - c.startTime);
+    const value = kfProp === 'position'
+      ? { x: c.transform?.x || 0, y: c.transform?.y || 0 }
+      : kfProp === 'scale' ? (c.transform?.scaleX ?? 1) : (c.rotation || 0);
+    const rest = (c.keyframes || []).filter((k) => !(k.property === kfProp && Math.abs(k.time - rel) < 0.05));
+    updateClip(c.id, {
+      keyframes: [...rest, { property: kfProp, time: rel, value } as any].sort((a, b) => a.time - b.time),
+    });
+  };
+  const removeKeyframe = (clip: VideoClip, i: number) => {
+    const next = (clip.keyframes || []).filter((_, idx) => idx !== i);
+    updateClip(clip.id, { keyframes: next });
   };
 
   const setTransition = (clipId: string, transition: Transition) => {
@@ -907,7 +1069,7 @@ export function VideoEditorPage() {
     setTracks(prev => prev.map(t => t.id === trackId ? { ...t, locked: !t.locked } : t));
   };
 
-  const historyRef = useRef<Array<{ clips: VideoClip[]; audioClips: AudioClip[]; tracks: TimelineTrack[] }>>([]);
+  const historyRef = useRef<Array<{ clips: VideoClip[]; audioClips: AudioClip[]; tracks: TimelineTrack[]; textElements: VideoTextElement[]; transitions: Map<string, Transition> }>>([]);
   const historyIndexRef = useRef(-1);
   const lastHistoryAtRef = useRef(0);
   const applyingHistoryRef = useRef(false);
@@ -929,7 +1091,7 @@ export function VideoEditorPage() {
       return;
     }
     const current = historyRef.current[historyIndexRef.current];
-    if (current && current.clips === clips && current.audioClips === audioClips && current.tracks === tracks) {
+    if (current && current.clips === clips && current.audioClips === audioClips && current.tracks === tracks && current.textElements === textElementsV && current.transitions === transitions) {
       applyingHistoryRef.current = false;
       return;
     }
@@ -943,23 +1105,27 @@ export function VideoEditorPage() {
     const sameStructure = !!prevEntry
       && prevEntry.clips.length === clips.length
       && prevEntry.audioClips.length === audioClips.length
+      && prevEntry.textElements.length === textElementsV.length
       && prevEntry.clips.every((c, i) => c.id === clips[i].id)
-      && prevEntry.audioClips.every((c, i) => c.id === audioClips[i].id);
+      && prevEntry.audioClips.every((c, i) => c.id === audioClips[i].id)
+      && prevEntry.textElements.every((t, i) => t.id === textElementsV[i].id)
+      && prevEntry.transitions.size === transitions.size
+      && Array.from(transitions.keys()).every((k) => prevEntry.transitions.has(k));
     if (sameStructure && now - lastHistoryAtRef.current < 700) {
       historyRef.current = historyRef.current.slice(0, historyIndexRef.current + 1);
-      historyRef.current[historyIndexRef.current] = { clips, audioClips, tracks };
+      historyRef.current[historyIndexRef.current] = { clips, audioClips, tracks, textElements: textElementsV, transitions };
       lastHistoryAtRef.current = now;
       return;
     }
     lastHistoryAtRef.current = now;
     historyRef.current = historyRef.current.slice(0, historyIndexRef.current + 1);
-    historyRef.current.push({ clips, audioClips, tracks });
+    historyRef.current.push({ clips, audioClips, tracks, textElements: textElementsV, transitions });
     historyIndexRef.current++;
     if (historyRef.current.length > 50) {
       historyRef.current.shift();
       historyIndexRef.current--;
     }
-  }, [clips, audioClips, tracks, currentVideoProject?.id]);
+  }, [clips, audioClips, tracks, textElementsV, transitions, currentVideoProject?.id]);
 
   const undo = () => {
     if (historyIndexRef.current > 0) {
@@ -970,6 +1136,8 @@ export function VideoEditorPage() {
       setClips(state.clips);
       setAudioClips(state.audioClips);
       setTracks(state.tracks);
+      setTextElementsV(state.textElements);
+      setTransitions(state.transitions);
     }
   };
 
@@ -982,6 +1150,8 @@ export function VideoEditorPage() {
       setClips(state.clips);
       setAudioClips(state.audioClips);
       setTracks(state.tracks);
+      setTextElementsV(state.textElements);
+      setTransitions(state.transitions);
     }
   };
 
@@ -993,10 +1163,11 @@ export function VideoEditorPage() {
       updateVideoProject(currentVideoProject.id, { 
         videoClips: clips, 
         audioClips: audioClips,
-        tracks 
+        tracks,
+        transitions: Array.from(transitions.entries()) as any
       });
       showToast({ type: 'success', title: 'Proyecto guardado' });
-      savedHashRef.current = clipsHash(clips, audioClips, tracks, textElementsV);
+      savedHashRef.current = clipsHash(clips, audioClips, tracks, textElementsV, transitions);
       window.dispatchEvent(new CustomEvent('editverse:saved'));
       hideLoader();
     } catch (error) {
@@ -1017,7 +1188,12 @@ export function VideoEditorPage() {
 
   const handleExport = async (preset: ExportPreset) => {
     // Las pistas ocultas no entran en la exportación (tampoco en la vista previa)
-    const exportClips = clips.filter((c) => videoTrackOf(c)?.visible !== false);
+    // En orden de timeline (pista y luego tiempo): el export encadena en este
+    // orden y las transiciones se aplican entre consecutivos.
+    const exportClips = clips
+      .filter((c) => videoTrackOf(c)?.visible !== false)
+      .slice()
+      .sort((a, b) => a.startTime - b.startTime || (a.track || 0) - (b.track || 0));
     const exportAudioClips = audioClips.filter((c) => audioTrackOf(c)?.visible !== false);
     if (exportClips.length === 0 && exportAudioClips.length === 0) {
       showToast({ type: 'error', title: 'Sin clips para exportar', message: 'Agrega al menos un clip de video o audio antes de exportar.' });
@@ -1574,13 +1750,56 @@ export function VideoEditorPage() {
                 src={previewClip.fileData}
                 className="block max-h-full max-w-full min-h-0 bg-black object-contain"
                 style={{
-                  transform: `translate(${previewClip.transform?.x || 0}px, ${previewClip.transform?.y || 0}px) rotate(${previewClip.rotation || 0}deg) scale(${(previewClip.transform?.scaleX || 1) * (previewClip.flipH ? -1 : 1)}, ${(previewClip.transform?.scaleY || 1) * (previewClip.flipV ? -1 : 1)})`,
+                  transform: `translate(${previewAnim ? previewAnim.x : previewClip.transform?.x || 0}px, ${previewAnim ? previewAnim.y : previewClip.transform?.y || 0}px) rotate(${previewAnim ? previewAnim.rotation : previewClip.rotation || 0}deg) scale(${(previewClip.transform?.scaleX || 1) * (previewAnim?.scale ?? 1) * (previewClip.flipH ? -1 : 1)}, ${(previewClip.transform?.scaleY || 1) * (previewAnim?.scale ?? 1) * (previewClip.flipV ? -1 : 1)})`,
                   opacity: previewClip.opacity,
                   filter: previewFilter,
                 }}
                 playsInline
                 preload="auto"
               />
+              {previewOverlayClip && (
+                <video
+                  key={`lay-${previewOverlayClip.id}`}
+                  ref={layerVideoRef}
+                  src={previewOverlayClip.fileData}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  style={{
+                    transform: `translate(${previewOverlayClip.transform?.x || 0}px, ${previewOverlayClip.transform?.y || 0}px) rotate(${previewOverlayClip.rotation || 0}deg) scale(${(previewOverlayClip.transform?.scaleX || 1) * (previewOverlayClip.flipH ? -1 : 1)}, ${(previewOverlayClip.transform?.scaleY || 1) * (previewOverlayClip.flipV ? -1 : 1)})`,
+                    opacity: previewOverlayClip.opacity,
+                  }}
+                  muted
+                  playsInline
+                  preload="auto"
+                />
+              )}
+              {transitionPreview && (() => {
+                const tp = transitionPreview;
+                const p = Math.min(1, Math.max(0, tp.p));
+                const overlayClip = tp.mainIsB ? tp.a : tp.b;
+                const style: React.CSSProperties = { opacity: 1 };
+                if (tp.type === 'crossfade' || tp.type === 'zoom') style.opacity = tp.mainIsB ? 1 - p : p;
+                if (tp.type === 'dip') style.opacity = 0;
+                if (tp.type === 'wipe') style.clipPath = tp.mainIsB ? `inset(0 0 0 ${p * 100}%)` : `inset(0 ${(1 - p) * 100}% 0 0)`;
+                if (tp.type === 'slide') style.transform = tp.mainIsB ? `translateX(${-p * 100}%)` : `translateX(${(1 - p) * 100}%)`;
+                if (tp.type === 'zoom') style.transform = `scale(${tp.mainIsB ? 1 + p * 0.3 : 1 + (1 - p) * 0.15})`;
+                return (
+                  <>
+                    <video
+                      key={`tr-${tp.a.id}-${tp.b.id}`}
+                      ref={overlayVideoRef}
+                      src={overlayClip.fileData}
+                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                      style={style}
+                      muted
+                      playsInline
+                      preload="auto"
+                    />
+                    {tp.type === 'dip' && (
+                      <div className="pointer-events-none absolute inset-0 bg-black" style={{ opacity: 1 - Math.abs(2 * p - 1) }} />
+                    )}
+                  </>
+                );
+              })()}
               <div className="pointer-events-none absolute inset-0 overflow-hidden">
                 {textElementsV
                   .filter((el) => timelinePosition >= el.start && timelinePosition < el.end)
@@ -1755,6 +1974,103 @@ export function VideoEditorPage() {
                     <h4 className="mb-2 text-sm font-medium text-gray-200">Velocidad</h4>
                     <label className="block text-xs text-gray-400">{(selectedClip as VideoClip).speed}×</label>
                     <input type="range" min="0.25" max="4" step="0.25" value={(selectedClip as VideoClip).speed} onChange={(e) => updateClip(selectedClip.id, { speed: parseFloat(e.target.value) })} className="w-full accent-primary-500" />
+                  </div>
+                  <div>
+                    <h4 className="mb-2 text-sm font-medium text-gray-200">Transición con el clip anterior</h4>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[{ id: 'none', name: 'Ninguna' }, ...TRANSITION_TYPES.filter((t) => t.id !== 'none')].map((t) => {
+                        const cur = transitions.get(selectedClip.id);
+                        const activeType = cur?.type || 'none';
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => {
+                              if (t.id === 'none') removeTransition(selectedClip.id);
+                              else setTransition(selectedClip.id, { ...(cur || DEFAULT_TRANSITION), type: t.id });
+                            }}
+                            className={`rounded-md px-2 py-1 text-xs ${activeType === t.id ? 'bg-primary-600 text-white' : 'bg-gray-700 text-gray-300 hover:bg-gray-600'}`}
+                          >
+                            {t.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {transitions.get(selectedClip.id) && transitions.get(selectedClip.id)!.type !== 'none' && (() => {
+                      const tr = transitions.get(selectedClip.id)!;
+                      return (
+                        <div className="mt-2 space-y-2">
+                          <label className="block text-xs text-gray-400">Duración: {tr.duration.toFixed(1)} s</label>
+                          <input
+                            type="range" min="0.2" max="3" step="0.1" value={tr.duration}
+                            onChange={(e) => setTransition(selectedClip.id, { ...tr, duration: parseFloat(e.target.value) })}
+                            className="w-full accent-primary-500"
+                          />
+                          <p className="text-[11px] text-gray-500">La mezcla ocupa el final del clip anterior y el comienzo de este.</p>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                  {(selectedClip as VideoClip).track > 0 && (() => {
+                    const vc = selectedClip as VideoClip;
+                    const ck = vc.chromaKey || { enabled: false, color: '#00ff00', similarity: 0.1, blend: 0.1 };
+                    const setCk = (patch: Partial<NonNullable<VideoClip['chromaKey']>>) =>
+                      updateClip(vc.id, { chromaKey: { ...ck, ...patch } });
+                    return (
+                      <div>
+                        <h4 className="mb-2 text-sm font-medium text-gray-200">Croma (pantalla verde)</h4>
+                        <label className="flex items-center gap-2 text-sm text-gray-300">
+                          <input type="checkbox" checked={!!ck.enabled} onChange={(e) => setCk({ enabled: e.target.checked })} className="h-4 w-4 accent-primary-500" />
+                          Quitar el fondo verde de esta capa
+                        </label>
+                        {ck.enabled && (
+                          <div className="mt-2 space-y-1">
+                            <label className="block text-xs text-gray-400">Similitud: {(ck.similarity ?? 0.1).toFixed(2)}</label>
+                            <input type="range" min="0.01" max="0.5" step="0.01" value={ck.similarity ?? 0.1} onChange={(e) => setCk({ similarity: parseFloat(e.target.value) })} className="w-full accent-primary-500" />
+                            <label className="block text-xs text-gray-400">Mezcla: {(ck.blend ?? 0.1).toFixed(2)}</label>
+                            <input type="range" min="0" max="0.5" step="0.01" value={ck.blend ?? 0.1} onChange={(e) => setCk({ blend: parseFloat(e.target.value) })} className="w-full accent-primary-500" />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  <div>
+                    <h4 className="mb-2 text-sm font-medium text-gray-200">Keyframes (animación)</h4>
+                    <div className="flex gap-1.5">
+                      <select
+                        value={kfProp}
+                        onChange={(e) => setKfProp(e.target.value as 'position' | 'scale' | 'rotation')}
+                        className="input-field flex-1 bg-gray-700 text-xs text-white"
+                        aria-label="Propiedad del keyframe"
+                      >
+                        <option value="position">Posición (X/Y)</option>
+                        <option value="scale">Escala</option>
+                        <option value="rotation">Rotación</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={addKeyframeAtPlayhead}
+                        className="rounded-md bg-primary-600 px-2 py-1 text-xs text-white hover:bg-primary-700"
+                        title="Añade un keyframe en la posición actual del playhead con el valor actual del clip"
+                      >
+                        Añadir keyframe
+                      </button>
+                    </div>
+                    {((selectedClip as VideoClip).keyframes || []).length > 0 ? (
+                      <div className="mt-2 space-y-1">
+                        {(selectedClip as VideoClip).keyframes!.map((k, i) => (
+                          <div key={`${k.property}-${k.time}-${i}`} className="flex items-center justify-between rounded bg-gray-700/60 px-2 py-1 text-[11px] text-gray-200">
+                            <span>
+                              {k.property === 'position' ? 'Posición' : k.property === 'scale' ? 'Escala' : 'Rotación'} @ {Number(k.time).toFixed(2)}s ·{' '}
+                              {typeof k.value === 'number' ? Number(k.value).toFixed(2) : `(${Math.round((k.value as any).x)}, ${Math.round((k.value as any).y)})`}
+                            </span>
+                            <button type="button" onClick={() => removeKeyframe(selectedClip as VideoClip, i)} className="ml-2 text-gray-400 hover:text-white" aria-label="Quitar keyframe">×</button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-gray-500">Sin keyframes. Se animan en el monitor y en el export.</p>
+                    )}
                   </div>
                 </>
               )}
@@ -2192,7 +2508,7 @@ export function VideoEditorPage() {
                 </motion.div>
                 {/* Línea de textos tras la última pista de vídeo: un clip por texto */}
                 {track.type === 'video' && tracks.filter((t) => t.type === 'video').pop()?.id === track.id && (
-                  <div className="relative flex border-b border-gray-800" style={{ height: 36 }}>
+                  <div className="relative flex border-b border-gray-800" style={{ height: Math.max(36, textRows.count * 28 + 8) }}>
                     <div className="flex w-36 flex-shrink-0 items-center gap-1.5 border-r border-gray-700 bg-gray-800 px-2">
                       <Type className="h-3.5 w-3.5 text-purple-400" />
                       <span className="whitespace-nowrap text-xs font-medium text-purple-400">Textos</span>
@@ -2206,12 +2522,13 @@ export function VideoEditorPage() {
                       {textElementsV.map((el) => {
                         const active = timelinePosition >= el.start && timelinePosition < el.end;
                         const sel = selectedTextId === el.id;
+                        const row = textRows.rowOf.get(el.id) ?? 0;
                         return (
                           <div
                             key={el.id}
                             title={`Texto: ${el.text} (${el.start.toFixed(1)}s → ${el.end.toFixed(1)}s). Arrastra para moverlo en el tiempo; tira de los bordes para cambiar cuánto dura.`}
-                            className={`absolute bottom-1 top-1 flex cursor-grab touch-none items-center overflow-hidden rounded active:cursor-grabbing ${active ? 'bg-purple-500' : 'bg-purple-700/80'} ${sel ? 'z-10 ring-2 ring-white/90' : ''}`}
-                            style={{ left: timeToPixel(el.start), width: Math.max(10, timeToPixel(el.end - el.start)) }}
+                            className={`absolute flex cursor-grab touch-none items-center overflow-hidden rounded active:cursor-grabbing ${active ? 'bg-purple-500' : 'bg-purple-700/80'} ${sel ? 'z-10 ring-2 ring-white/90' : ''}`}
+                            style={{ left: timeToPixel(el.start), width: Math.max(10, timeToPixel(el.end - el.start)), top: row * 28 + 4, height: 24 }}
                             onPointerDown={(e) => handleTextClipDown(e, el)}
                             onPointerMove={handleTextClipMove}
                             onPointerUp={handleTextClipUp}
@@ -2551,7 +2868,7 @@ const VideoClipItem = React.memo(function VideoClipItem({
           style={{ left: transition.alignment === 'end' ? width - 20 : transition.alignment === 'start' ? 0 : width/2 - 10 }}
           title={`${transition.type} ${transition.duration}s`}
         >
-          <span className="text-xs font-bold text-white drop-shadow">{TRANSITION_TYPES.find(t => t.id === transition.type)?.icon}</span>
+          <span className="rounded bg-black/60 px-0.5 text-[9px] font-bold leading-tight text-white">fx</span>
         </div>
       )}
       
