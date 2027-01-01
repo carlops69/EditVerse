@@ -21,6 +21,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   { id: 'photo.tool.text', label: 'Herramienta Texto', scope: 'photo', def: 'KeyT' },
   { id: 'photo.tool.draw', label: 'Herramienta Dibujar', scope: 'photo', def: 'KeyB' },
   { id: 'photo.tool.sticker', label: 'Herramienta Stickers', scope: 'photo', def: 'KeyS' },
+  { id: 'photo.tool.layers', label: 'Herramienta Capas', scope: 'photo', def: 'KeyL' },
   { id: 'photo.brush.smaller', label: 'Pincel más pequeño', scope: 'photo', def: 'BracketLeft' },
   { id: 'photo.brush.bigger', label: 'Pincel más grande', scope: 'photo', def: 'BracketRight' },
   // Vídeo

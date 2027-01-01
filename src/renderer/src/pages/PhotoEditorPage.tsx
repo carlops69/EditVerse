@@ -11,6 +11,7 @@ import {
   Crop, Sliders, Image, Type, PenTool, Sticker,
   Undo2, Redo2, Save, Download, X, ChevronDown, MoreHorizontal,
   Sun, Moon, Contrast, Zap, Eye, EyeOff, Plus, CheckCircle, Eraser,
+  Layers, ArrowUp, ArrowDown, Trash2,
 } from 'lucide-react';
 
 // Filtros predefinidos
@@ -48,6 +49,23 @@ export const HSL_CHANNELS = [
   { id: 'magentas', label: 'Magentas', center: 330 },
 ] as const;
 
+export type LevelsAdjust = { inBlack: number; inWhite: number; gamma: number; outBlack: number; outWhite: number };
+export type SelectiveBlur = {
+  enabled: boolean;
+  strength: number;  // radio del desenfoque en px
+  radius: number;    // radio de la zona enfocada (% del lado menor)
+  feather: number;   // suavizado del borde de la máscara (0-100 % del radio)
+  centerX: number;   // 0-100 % del ancho
+  centerY: number;   // 0-100 % del alto
+  invert: boolean;   // false = fondo desenfocado, true = centro desenfocado
+};
+export const DEFAULT_LEVELS: LevelsAdjust = { inBlack: 0, inWhite: 255, gamma: 1, outBlack: 0, outWhite: 255 };
+export const DEFAULT_CURVE = [0, 64, 128, 192, 255];
+export const CURVE_POINT_LABELS = ['Sombras', 'Medios bajos', 'Medios', 'Medios altos', 'Altas luces'];
+export const DEFAULT_SELECTIVE_BLUR: SelectiveBlur = {
+  enabled: false, strength: 12, radius: 45, feather: 60, centerX: 50, centerY: 50, invert: false,
+};
+
 export const DEFAULT_ADJUSTMENTS = {
   brightness: 100,
   contrast: 100,
@@ -65,6 +83,9 @@ export const DEFAULT_ADJUSTMENTS = {
   fade: 0,
   clarity: 0,
   grain: 0,
+  levels: { ...DEFAULT_LEVELS },
+  curve: [...DEFAULT_CURVE],
+  selectiveBlur: { ...DEFAULT_SELECTIVE_BLUR },
   hsl: {
     reds: { h: 0, s: 0, l: 0 },
     oranges: { h: 0, s: 0, l: 0 },
@@ -128,6 +149,78 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   return [Math.round(hue2rgb(h + 1 / 3) * 255), Math.round(hue2rgb(h) * 255), Math.round(hue2rgb(h - 1 / 3) * 255)];
 }
 
+// --- Curvas y niveles (LUT de tono) ---
+export function isLevelsNeutral(l: LevelsAdjust): boolean {
+  return l.inBlack === 0 && l.inWhite === 255 && l.gamma === 1 && l.outBlack === 0 && l.outWhite === 255;
+}
+export function isCurveNeutral(points: number[]): boolean {
+  if (points.length < 2) return true;
+  // Tolerancia de 1: con 5 puntos la identidad cae en 63.75/127.5/191.25 y los
+  // sliders solo mueven enteros (64/128/192); exigir igualdad exacta dejaba la
+  // curva "activa" siempre y obligaba a un pase de píxeles en cada repintado.
+  return points.every((v, i) => Math.abs(v - (i * 255) / (points.length - 1)) <= 1);
+}
+
+// Curva suave monótona (Hermite cúbica con limitador de Fritsch-Carlson):
+// no inventa picos entre puntos aunque se arrastren muy juntos.
+export function buildCurveLut(points: number[]): Uint8ClampedArray {
+  const n = points.length;
+  const xs = points.map((_, i) => (i * 255) / (n - 1));
+  const ys = points.map((v) => Math.max(0, Math.min(255, v)));
+  const d: number[] = [];
+  for (let i = 0; i < n - 1; i++) d.push(ys[i + 1] - ys[i]);
+  const m: number[] = new Array(n);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) { m[i] = 0; m[i + 1] = 0; continue; }
+    const a = m[i] / d[i];
+    const b = m[i + 1] / d[i];
+    const s = a * a + b * b;
+    if (s > 9) { const k = 3 / Math.sqrt(s); m[i] = k * a * d[i]; m[i + 1] = k * b * d[i]; }
+  }
+  const lut = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) {
+    let j = 0;
+    while (j < n - 2 && i > xs[j + 1]) j++;
+    const h = Math.max(1e-6, xs[j + 1] - xs[j]);
+    const t = Math.max(0, Math.min(1, (i - xs[j]) / h));
+    const t2 = t * t;
+    const t3 = t2 * t;
+    // m[] ya incluye el espaciado (d = Δy sin dividir por h), así que va tal cual
+    const v = (2 * t3 - 3 * t2 + 1) * ys[j] + (t3 - 2 * t2 + t) * m[j]
+      + (-2 * t3 + 3 * t2) * ys[j + 1] + (t3 - t2) * m[j + 1];
+    lut[i] = Math.max(0, Math.min(255, v));
+  }
+  return lut;
+}
+
+// LUT combinada: primero niveles de entrada/salida + gamma, luego la curva maestra.
+// Devuelve null si no hay nada activo (no paga el coste de un pase extra).
+export function buildToneLut(levels: LevelsAdjust, curve: number[]): Uint8ClampedArray | null {
+  const levelsActive = !isLevelsNeutral(levels);
+  const curveActive = !isCurveNeutral(curve);
+  if (!levelsActive && !curveActive) return null;
+  const curveLut = curveActive ? buildCurveLut(curve) : null;
+  const lut = new Uint8ClampedArray(256);
+  const inB = Math.max(0, Math.min(254, levels.inBlack));
+  const inW = Math.max(inB + 1, Math.min(255, levels.inWhite));
+  const gamma = Math.max(0.01, levels.gamma);
+  for (let i = 0; i < 256; i++) {
+    let v: number = i;
+    if (levelsActive) {
+      let t = (v - inB) / (inW - inB);
+      t = Math.max(0, Math.min(1, t));
+      t = Math.pow(t, 1 / gamma);
+      v = levels.outBlack + t * (levels.outWhite - levels.outBlack);
+    }
+    if (curveLut) v = curveLut[Math.max(0, Math.min(255, Math.round(v)))];
+    lut[i] = Math.max(0, Math.min(255, Math.round(v)));
+  }
+  return lut;
+}
+
 export function PhotoEditorPage() {
   const { t } = useTranslation();
   const { 
@@ -142,7 +235,7 @@ export function PhotoEditorPage() {
   const electronAPI = useElectron();
 
   // Estado del editor
-  const [activeTool, setActiveTool] = useState<'select' | 'crop' | 'rotate' | 'filter' | 'adjust' | 'text' | 'draw' | 'sticker'>('select');
+  const [activeTool, setActiveTool] = useState<'select' | 'crop' | 'rotate' | 'filter' | 'adjust' | 'text' | 'draw' | 'sticker' | 'layers'>('select');
   const [canvasScale, setCanvasScale] = useState(1);
   const canvasScaleRef = useRef(1);
   canvasScaleRef.current = canvasScale;
@@ -156,8 +249,15 @@ export function PhotoEditorPage() {
     id: string; imageData: string; x: number; y: number; width: number; height: number;
     rotation: number; scale: number; opacity?: number; flipH?: boolean;
   };
-  type OverlayState = { drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[] };
-  type HistoryEntry = { imageData: string; width: number; height: number; drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[]; fineAngle: number };
+  type LayerBlend = 'normal' | 'multiply' | 'screen' | 'overlay' | 'soft-light' | 'darken' | 'lighten';
+  type LayerItem = {
+    id: string; name: string; imageData: string;
+    baseWidth: number; baseHeight: number; scale: number;
+    x: number; y: number; rotation: number; opacity: number;
+    visible: boolean; blend: LayerBlend; flipH?: boolean;
+  };
+  type OverlayState = { drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[]; layers: LayerItem[] };
+  type HistoryEntry = { imageData: string; width: number; height: number; drawPaths: DrawPath[]; textElements: TextItem[]; stickers: StickerItem[]; layers: LayerItem[]; fineAngle: number };
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   
@@ -203,6 +303,13 @@ export function PhotoEditorPage() {
   const [stickers, setStickers] = useState<StickerItem[]>([]);
   useEffect(() => { stickerRef.current = stickers; }, [stickers]);
   const [selectedStickerId, setSelectedStickerId] = useState<string | null>(null);
+
+  // Capas (imágenes superpuestas con opacidad y modo de fusión)
+  const [layers, setLayers] = useState<LayerItem[]>([]);
+  const layersRef = useRef<LayerItem[]>([]);
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const layerInputRef = useRef<HTMLInputElement>(null);
+  const layerImgCacheRef = useRef(new Map<string, HTMLImageElement>());
   
   // Referencias
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -216,6 +323,8 @@ export function PhotoEditorPage() {
   // Cachés de rendimiento: base ya filtrada, tinta reutilizable, snapshot PNG de la base
   const baseCacheRef = useRef<{ src: any; key: string; canvas: HTMLCanvasElement } | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurMaskRef = useRef<HTMLCanvasElement | null>(null);
   const baseSnapCacheRef = useRef<{ src: any; width: number; height: number; dataUrl: string } | null>(null);
   const skipRedrawRef = useRef(0); // hasta cuándo (timestamp) saltarse el repintado del efecto
   const previewRafRef = useRef(0);
@@ -252,12 +361,16 @@ export function PhotoEditorPage() {
         ctx.drawImage(img, 0, 0);
         
         // Reset estado
-        const initialEntry: HistoryEntry = { imageData: currentImage, width: img.width, height: img.height, drawPaths: [], textElements: [], stickers: [], fineAngle: 0 };
+        const initialEntry: HistoryEntry = { imageData: currentImage, width: img.width, height: img.height, drawPaths: [], textElements: [], stickers: [], layers: [], fineAngle: 0 };
         historyRef.current = [initialEntry];
         historyIndexRef.current = 0;
         textRef.current = [];
         stickerRef.current = [];
         drawPathsRef.current = [];
+        layersRef.current = [];
+        setLayers([]);
+        layerImgCacheRef.current.clear();
+        setSelectedLayerId(null);
         setHistory([initialEntry]);
         setHistoryIndex(0);
         setSelectedTextId(null);
@@ -272,7 +385,7 @@ export function PhotoEditorPage() {
         setDrawPaths([]);
         setStickers([]);
         // Hash limpio = estado recién reseteado (para no marcar «sin guardar» al abrir)
-        savedStateRef.current = JSON.stringify({ h: 0, a: cloneDefaultAdjustments(), f: 'none', fi: 100, t: [], d: [], s: [], fa: 0 });
+        savedStateRef.current = JSON.stringify({ h: 0, a: cloneDefaultAdjustments(), f: 'none', fi: 100, t: [], d: [], s: [], l: [], fa: 0 });
         lastLoadedPidRef.current = currentPhotoProject?.id ?? null;
         // Ajustar el zoom solo al cambiar de proyecto: este efecto también
         // corre tras cada guardado en el historial (rotar, dibujar, aplicar
@@ -319,19 +432,23 @@ export function PhotoEditorPage() {
     drawPaths: drawPathsRef.current,
     textElements: textRef.current,
     stickers: stickerRef.current,
+    layers: layersRef.current,
   });
   const applyOverlays = (next: Partial<OverlayState>): OverlayState => {
     const merged: OverlayState = {
       drawPaths: next.drawPaths ?? drawPathsRef.current,
       textElements: next.textElements ?? textRef.current,
       stickers: next.stickers ?? stickerRef.current,
+      layers: next.layers ?? layersRef.current,
     };
     drawPathsRef.current = merged.drawPaths;
     textRef.current = merged.textElements;
     stickerRef.current = merged.stickers;
+    layersRef.current = merged.layers;
     setDrawPaths(merged.drawPaths);
     setTextElements(merged.textElements);
     setStickers(merged.stickers);
+    setLayers(merged.layers);
     return merged;
   };
 
@@ -345,6 +462,7 @@ export function PhotoEditorPage() {
     const paths = ov?.drawPaths ?? drawPaths;
     const texts = ov?.textElements ?? textElements;
     const stickersAll = ov?.stickers ?? stickers;
+    const layersAll = ov?.layers ?? layers;
     const livePath = ov?.currentPath ?? currentPathRef.current;
 
     // Rotación fina: se aplica solo al dibujar; la imagen base no se toca
@@ -416,10 +534,11 @@ export function PhotoEditorPage() {
     // temperatura/tinte, desvanecido, vibración, HSL por canal y grano.
     const hslAdj = adj.hsl || cloneDefaultAdjustments().hsl;
     const hslValues = Object.values(hslAdj) as Array<{ h: number; s: number; l: number }>;
+    const toneLut = buildToneLut(adj.levels, adj.curve);
     const needsPixelPass =
       adj.sharpen > 0 || adj.clarity !== 0 || adj.vibrance !== 0 || adj.shadows !== 0 ||
       adj.highlights !== 0 || adj.temperature !== 0 || adj.tint !== 0 || adj.fade !== 0 ||
-      adj.grain > 0 || hslValues.some((c) => c.h || c.s || c.l);
+      adj.grain > 0 || hslValues.some((c) => c.h || c.s || c.l) || !!toneLut;
     if (needsPixelPass) {
       const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const data = imageData.data;
@@ -427,14 +546,16 @@ export function PhotoEditorPage() {
       const width = canvas.width;
       const height = canvas.height;
       const kernel = adj.sharpen / 100 + adj.clarity / 100 * 0.4;
-      for (let y = 1; y < height - 1; y++) {
-        for (let x = 1; x < width - 1; x++) {
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
           const idx = (y * width + x) * 4;
           if (src[idx + 3] < 5) continue;
           let r = src[idx];
           let g = src[idx + 1];
           let b = src[idx + 2];
-          if (kernel !== 0) {
+          // La nitidez necesita vecinos: solo en el interior (el marco de 1 px
+          // se queda con los ajustes por píxel, sin convolución)
+          if (kernel !== 0 && x > 0 && x < width - 1 && y > 0 && y < height - 1) {
             const vals = [r, g, b];
             for (let c = 0; c < 3; c++) {
               const center = src[idx + c];
@@ -484,12 +605,78 @@ export function PhotoEditorPage() {
             const noise = (hsh / 4294967295 - 0.5) * adj.grain * 2.55;
             r += noise; g += noise; b += noise;
           }
+          // Curvas y niveles al final del tono: LUT de 256 valores por canal
+          if (toneLut) {
+            r = toneLut[Math.max(0, Math.min(255, Math.round(r)))];
+            g = toneLut[Math.max(0, Math.min(255, Math.round(g)))];
+            b = toneLut[Math.max(0, Math.min(255, Math.round(b)))];
+          }
           data[idx] = r;
           data[idx + 1] = g;
           data[idx + 2] = b;
         }
       }
       ctx.putImageData(imageData, 0, 0);
+    }
+    // Desenfoque selectivo: copia desenfocada + máscara radial (nítido dentro / fuera o al revés)
+    const sb = adj.selectiveBlur;
+    if (sb && sb.enabled && sb.strength > 0) {
+      const W = canvas.width;
+      const H = canvas.height;
+      const pad = Math.min(200, Math.ceil(sb.strength * 2));
+      // Canvas reutilizados entre repintados (no asignar dos W×H por cada frame)
+      let blurC = blurCanvasRef.current;
+      if (!blurC) { blurC = document.createElement('canvas'); blurCanvasRef.current = blurC; }
+      if (blurC.width !== W || blurC.height !== H) { blurC.width = W; blurC.height = H; }
+      const bctx = blurC.getContext('2d')!;
+      bctx.setTransform(1, 0, 0, 1, 0, 0);
+      bctx.globalCompositeOperation = 'source-over';
+      bctx.globalAlpha = 1;
+      bctx.clearRect(0, 0, W, H);
+      bctx.filter = `blur(${sb.strength}px)`;
+      // Copia 1:1 (sin reescalar: la capa nítida y la desenfocada deben coincidir)
+      bctx.drawImage(canvas, 0, 0, W, H);
+      if (pad > 0) {
+        // Extiende 1 px de cada borde hacia fuera: si no, el blur deja el marco transparente
+        bctx.drawImage(canvas, 0, 0, 1, H, -pad, 0, pad, H);
+        bctx.drawImage(canvas, W - 1, 0, 1, H, W, 0, pad, H);
+        bctx.drawImage(canvas, 0, 0, W, 1, 0, -pad, W, pad);
+        bctx.drawImage(canvas, 0, H - 1, W, 1, 0, H, W, pad);
+        bctx.drawImage(canvas, 0, 0, 1, 1, -pad, -pad, pad, pad);
+        bctx.drawImage(canvas, W - 1, 0, 1, 1, W, -pad, pad, pad);
+        bctx.drawImage(canvas, 0, H - 1, 1, 1, -pad, H, pad, pad);
+        bctx.drawImage(canvas, W - 1, H - 1, 1, 1, W, H, pad, pad);
+      }
+      bctx.filter = 'none';
+      let maskC = blurMaskRef.current;
+      if (!maskC) { maskC = document.createElement('canvas'); blurMaskRef.current = maskC; }
+      if (maskC.width !== W || maskC.height !== H) { maskC.width = W; maskC.height = H; }
+      const mctx = maskC.getContext('2d')!;
+      mctx.setTransform(1, 0, 0, 1, 0, 0);
+      mctx.globalCompositeOperation = 'source-over';
+      mctx.clearRect(0, 0, W, H);
+      const cx = (W * sb.centerX) / 100;
+      const cy = (H * sb.centerY) / 100;
+      const r = Math.max(1, (Math.min(W, H) * sb.radius) / 100);
+      const featherK = Math.max(0, Math.min(100, sb.feather)) / 100;
+      const inner = Math.max(0, Math.min(r - 0.01, r * (1 - featherK)));
+      const grad = mctx.createRadialGradient(cx, cy, inner, cx, cy, r);
+      if (sb.invert) {
+        grad.addColorStop(0, 'rgba(0,0,0,1)');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+      } else {
+        grad.addColorStop(0, 'rgba(0,0,0,0)');
+        grad.addColorStop(1, 'rgba(0,0,0,1)');
+      }
+      mctx.fillStyle = grad;
+      mctx.fillRect(0, 0, W, H);
+      bctx.globalCompositeOperation = 'destination-in';
+      bctx.drawImage(maskC, 0, 0);
+      bctx.globalCompositeOperation = 'source-over';
+      ctx.save();
+      ctx.filter = 'none';
+      ctx.drawImage(blurC, 0, 0);
+      ctx.restore();
     }
     // Guardar copia de la base recién filtrada para los próximos repintados
     {
@@ -500,6 +687,38 @@ export function PhotoEditorPage() {
       baseCacheRef.current = { src: img, key: cacheKey, canvas: copy };
     }
     } // fin else (sin caché)
+
+    // Capas: imágenes superpuestas sobre la base (debajo de dibujo, stickers y textos)
+    ctx.save();
+    ctx.filter = 'none';
+    if (fineRad !== 0) {
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate(fineRad);
+      ctx.translate(-img.width / 2, -img.height / 2);
+    }
+    layersAll.forEach((layer) => {
+      if (!layer.visible) return;
+      let limg = layerImgCacheRef.current.get(layer.id);
+      if (!limg) {
+        limg = document.createElement('img');
+        limg.src = layer.imageData;
+        // vía ref: el onload puede llegar cuando el estado ya es más nuevo que este render
+        limg.onload = () => redrawFnRef.current?.();
+        layerImgCacheRef.current.set(layer.id, limg);
+      }
+      if (!limg.complete || limg.naturalWidth === 0) return;
+      const lw = layer.baseWidth * layer.scale;
+      const lh = layer.baseHeight * layer.scale;
+      ctx.save();
+      ctx.translate(layer.x + lw / 2, layer.y + lh / 2);
+      ctx.rotate((layer.rotation * Math.PI) / 180);
+      if (layer.flipH) ctx.scale(-1, 1);
+      ctx.globalAlpha = layer.opacity;
+      ctx.globalCompositeOperation = layer.blend === 'normal' ? 'source-over' : layer.blend;
+      ctx.drawImage(limg, -lw / 2, -lh / 2, lw, lh);
+      ctx.restore();
+    });
+    ctx.restore();
 
     // Dibujo en capa intermedia de solo-tinta: el borrador limpia ahí dentro,
     // nunca sobre la foto (antes dejaba un agujero transparente).
@@ -570,7 +789,7 @@ export function PhotoEditorPage() {
       if (!stickerImg) {
         stickerImg = document.createElement('img');
         stickerImg.src = sticker.imageData;
-        stickerImg.onload = () => redrawCanvas();
+        stickerImg.onload = () => redrawFnRef.current?.();
         stickerImgCacheRef.current.set(sticker.id, stickerImg);
       }
       if (!stickerImg.complete || stickerImg.naturalWidth === 0) return;
@@ -639,7 +858,7 @@ export function PhotoEditorPage() {
 
     // (El marco de recorte es solo UI DOM: CropOverlay. No se dibuja en el canvas para que nunca se hornee en exports/historial.)
 
-  }, [activeFilter, filterIntensity, adjustments, drawPaths, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, selectedTextId, fineAngle]);
+  }, [activeFilter, filterIntensity, adjustments, drawPaths, drawMode, drawColor, drawSize, drawOpacity, brushStyle, stickers, textElements, layers, selectedTextId, fineAngle]);
   redrawFnRef.current = redrawCanvas;
 
   // Capturas limpias: repintan sin el recuadro de selección, capturan y
@@ -686,6 +905,10 @@ export function PhotoEditorPage() {
   };
   useEffect(() => () => { flushStoreSync(); }, []); // al desmontar, no perder el último estado
 
+  // Clave ligera de capas para comparar overlays sin serializar su base64 en cada commit
+  const layersKey = (ls: LayerItem[] | undefined) =>
+    (ls ?? []).map((l) => [l.id, l.x, l.y, l.scale, l.rotation, l.opacity, l.visible, l.blend, l.flipH, l.baseWidth, l.baseHeight]);
+
   // Guardar en historial: entrada = imagen base + overlays completos.
   // Se captura la base desde imageRef (no el canvas compuesto), así al
   // restaurar no se duplica nada. Dedupe: si overlays+base no cambian, no-op.
@@ -695,6 +918,7 @@ export function PhotoEditorPage() {
       drawPaths: next?.drawPaths ?? drawPathsRef.current,
       textElements: next?.textElements ?? textRef.current,
       stickers: next?.stickers ?? stickerRef.current,
+      layers: next?.layers ?? layersRef.current,
     };
     const fine = fineOverride ?? fineAngle;
     const idx = historyIndexRef.current;
@@ -703,7 +927,8 @@ export function PhotoEditorPage() {
     // Pre-dedupe barato (sin codificar la base): overlays+dimensiones+rotación.
     // Los cambios de base (rotar/voltear/recortar) pasan force=true y siempre cuentan.
     if (!force && top && top.fineAngle === fine && top.width === dims.width && top.height === dims.height
-      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([merged.drawPaths, merged.textElements, merged.stickers])) {
+      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([merged.drawPaths, merged.textElements, merged.stickers])
+      && JSON.stringify(layersKey(top.layers)) === JSON.stringify(layersKey(merged.layers))) {
       return;
     }
     // Snapshot PNG de la base cacheado por identidad de la fuente: los commits
@@ -716,11 +941,12 @@ export function PhotoEditorPage() {
     }
     const entry: HistoryEntry = {
       imageData: snap.dataUrl, width: snap.width, height: snap.height,
-      drawPaths: merged.drawPaths, textElements: merged.textElements, stickers: merged.stickers,
+      drawPaths: merged.drawPaths, textElements: merged.textElements, stickers: merged.stickers, layers: merged.layers,
       fineAngle: fine,
     };
     if (!force && top && top.imageData === entry.imageData && top.fineAngle === entry.fineAngle && top.width === entry.width && top.height === entry.height
-      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([entry.drawPaths, entry.textElements, entry.stickers])) {
+      && JSON.stringify([top.drawPaths, top.textElements, top.stickers]) === JSON.stringify([entry.drawPaths, entry.textElements, entry.stickers])
+      && JSON.stringify(layersKey(top.layers)) === JSON.stringify(layersKey(entry.layers))) {
       return;
     }
     const newHistory = historyRef.current.slice(0, idx + 1);
@@ -784,16 +1010,20 @@ export function PhotoEditorPage() {
       drawPathsRef.current = entry.drawPaths ?? [];
       textRef.current = entry.textElements ?? [];
       stickerRef.current = entry.stickers ?? [];
+      layersRef.current = entry.layers ?? [];
       setDrawPaths(entry.drawPaths ?? []);
       setTextElements(entry.textElements ?? []);
       setStickers(entry.stickers ?? []);
+      setLayers(entry.layers ?? []);
       setFineAngle(entry.fineAngle ?? 0);
       setSelectedTextId(cur => (cur && (entry.textElements ?? []).some(t => t.id === cur) ? cur : null));
       setSelectedStickerId(cur => (cur && (entry.stickers ?? []).some(s => s.id === cur) ? cur : null));
+      setSelectedLayerId(cur => (cur && (entry.layers ?? []).some(l => l.id === cur) ? cur : null));
       redrawCanvas({
         drawPaths: entry.drawPaths ?? [],
         textElements: entry.textElements ?? [],
         stickers: entry.stickers ?? [],
+        layers: entry.layers ?? [],
         fineAngle: entry.fineAngle ?? 0,
         currentPath: [],
       });
@@ -804,6 +1034,7 @@ export function PhotoEditorPage() {
             drawPaths: entry.drawPaths ?? [],
             textElements: entry.textElements ?? [],
             stickers: entry.stickers ?? [],
+            layers: entry.layers ?? [],
             fineAngle: entry.fineAngle ?? 0,
             currentPath: [],
           }),
@@ -849,6 +1080,7 @@ export function PhotoEditorPage() {
     setActiveTool(tool);
     if (tool === 'text') setSelectedStickerId(null);
     if (tool === 'sticker') setSelectedTextId(null);
+    if (tool === 'layers') { setSelectedTextId(null); setSelectedStickerId(null); }
     if (tool === 'crop') initCrop();
     else if (isCropping) setIsCropping(false);
   };
@@ -874,6 +1106,7 @@ export function PhotoEditorPage() {
         else if (code === bound('photo.tool.text')) selectTool('text');
         else if (code === bound('photo.tool.draw')) selectTool('draw');
         else if (code === bound('photo.tool.sticker')) selectTool('sticker');
+        else if (code === bound('photo.tool.layers')) selectTool('layers');
         else if (code === bound('photo.brush.smaller')) setDrawSize((s) => Math.max(1, s - 2));
         else if (code === bound('photo.brush.bigger')) setDrawSize((s) => Math.min(50, s + 2));
         else if (code === 'Space' && !e.repeat) { e.preventDefault(); setSpacePan(true); }
@@ -891,9 +1124,9 @@ export function PhotoEditorPage() {
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         // Solo el elemento de la herramienta activa (nada de borrar texto+sticker a la vez)
-        if (activeTool === 'text' && selectedTextId) deleteTextById(selectedTextId);
-        else if (activeTool === 'sticker' && selectedStickerId) deleteStickerById(selectedStickerId);
-        e.preventDefault();
+        if (activeTool === 'text' && selectedTextId) { deleteTextById(selectedTextId); e.preventDefault(); }
+        else if (activeTool === 'sticker' && selectedStickerId) { deleteStickerById(selectedStickerId); e.preventDefault(); }
+        else if (activeTool === 'layers' && selectedLayerId) { deleteLayerById(selectedLayerId); e.preventDefault(); }
       }
     };
     
@@ -970,6 +1203,7 @@ export function PhotoEditorPage() {
       t: textElements,
       d: drawPaths.map((pth) => [pth.id, pth.points.length]),
       s: stickers.map((s) => [s.id, s.x, s.y, s.scale, s.rotation, s.opacity, s.flipH]),
+      l: layers.map((l) => [l.id, l.x, l.y, l.scale, l.rotation, l.opacity, l.visible, l.blend]),
       fa: fineAngle,
     });
   useEffect(() => {
@@ -982,7 +1216,7 @@ export function PhotoEditorPage() {
       return;
     }
     window.dispatchEvent(new CustomEvent('editverse:dirty', { detail: photoStateHash() !== savedStateRef.current }));
-  }, [adjustments, activeFilter, filterIntensity, textElements, drawPaths, stickers, fineAngle, historyIndex, currentPhotoProject?.id]);
+  }, [adjustments, activeFilter, filterIntensity, textElements, drawPaths, stickers, layers, fineAngle, historyIndex, currentPhotoProject?.id]);
 
   // Zoom con Ctrl+rueda anclado al cursor (la imagen crece desde donde miras)
   useEffect(() => {
@@ -1027,6 +1261,12 @@ export function PhotoEditorPage() {
       const cy = s.y + (s.height * s.scale) / 2;
       const q = fn({ x: cx, y: cy });
       return { ...s, x: q.x - (s.width * s.scale) / 2, y: q.y - (s.height * s.scale) / 2, rotation: rot(s.rotation), flipH: mirrorStickers ? !s.flipH : s.flipH };
+    }),
+    layers: ov.layers.map(l => {
+      const lw = l.baseWidth * l.scale;
+      const lh = l.baseHeight * l.scale;
+      const q = fn({ x: l.x + lw / 2, y: l.y + lh / 2 });
+      return { ...l, x: q.x - lw / 2, y: q.y - lh / 2, rotation: rot(l.rotation), flipH: mirrorStickers ? !l.flipH : l.flipH };
     }),
   });
 
@@ -1100,7 +1340,9 @@ export function PhotoEditorPage() {
     octx.drawImage(baked.source, -W / 2, -H / 2);
 
     const fn = (p: Pt): Pt => (direction === 'horizontal' ? { x: W - p.x, y: p.y } : { x: p.x, y: H - p.y });
-    const next = mapOverlays(baked.overlays, fn, r => -r, true);
+    // Espejo horizontal: rotación -r. Espejo vertical: 180 - r (con flipH) deja la imagen
+    // realmente invertida arriba/abajo aunque el sticker/capa esté girado.
+    const next = mapOverlays(baked.overlays, fn, direction === 'horizontal' ? (r) => -r : (r) => 180 - r, true);
 
     imageRef.current = out as any;
     setFineAngle(0);
@@ -1417,6 +1659,26 @@ export function PhotoEditorPage() {
       }
       return;
     }
+    // Con Ajustes abierto y el desenfoque selectivo activo: clic = mover el centro.
+    // Se mide sobre el rectángulo visible del canvas (mismo espacio en el que se
+    // pinta la máscara), así el centro no se desvía con la rotación fina.
+    if (activeTool === 'adjust' && adjustments.selectiveBlur?.enabled) {
+      const c = canvasRef.current;
+      if (c) {
+        const rect = c.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          setAdjustments((prev) => ({
+            ...prev,
+            selectiveBlur: {
+              ...prev.selectiveBlur,
+              centerX: Math.round(Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))),
+              centerY: Math.round(Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100))),
+            },
+          }));
+        }
+      }
+      return;
+    }
     if (e.altKey && activeTool === 'draw') {
       const coords = getCanvasCoords(e);
       const ctx = canvasRef.current?.getContext('2d');
@@ -1581,6 +1843,89 @@ export function PhotoEditorPage() {
     setSelectedStickerId(newSticker.id);
   };
 
+  // --- Capas ---
+  const addImageLayer = async (file: File) => {
+    try {
+      const base64 = await fileToBase64(file);
+      const img = await loadImage(base64);
+      const cw = canvasRef.current?.width || 800;
+      const ch = canvasRef.current?.height || 600;
+      // 100 % = la capa cabe entera dentro del lienzo
+      const fit = Math.min(cw / img.width, ch / img.height);
+      const bw = img.width * fit;
+      const bh = img.height * fit;
+      const newLayer: LayerItem = {
+        id: nextId('layer'),
+        name: (file.name || 'Capa').replace(/\.[^.]+$/, '').slice(0, 40) || 'Capa',
+        imageData: base64,
+        baseWidth: bw,
+        baseHeight: bh,
+        scale: 1,
+        x: (cw - bw) / 2,
+        y: (ch - bh) / 2,
+        rotation: 0,
+        opacity: 1,
+        visible: true,
+        blend: 'normal',
+      };
+      commitOverlays({ layers: [...layersRef.current, newLayer] });
+      setSelectedLayerId(newLayer.id);
+    } catch (err) {
+      showToast({ type: 'error', title: 'No se pudo agregar la capa', message: String(err) });
+    }
+  };
+
+  const handleLayerFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file && file.type.startsWith('image/')) addImageLayer(file);
+    e.target.value = '';
+  };
+
+  const patchLayer = (id: string, patch: Partial<LayerItem>, commit = true) => {
+    const next = layersRef.current.map((l) => (l.id === id ? { ...l, ...patch } : l));
+    if (commit) commitOverlays({ layers: next });
+    else updateOverlaysLive({ layers: next });
+  };
+
+  const deleteLayerById = (id: string) => {
+    commitOverlays({ layers: layersRef.current.filter((l) => l.id !== id) });
+    layerImgCacheRef.current.delete(id);
+    setSelectedLayerId((cur) => (cur === id ? null : cur));
+  };
+
+  // Mueve la capa en el orden de dibujo: delta +1 = más arriba (encima de la siguiente)
+  const moveLayer = (id: string, delta: number) => {
+    const arr = [...layersRef.current];
+    const i = arr.findIndex((l) => l.id === id);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= arr.length) return;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+    commitOverlays({ layers: arr });
+  };
+
+  // Escala conservando el centro de la capa
+  const scaleLayer = (id: string, scale: number) => {
+    const l = layersRef.current.find((x) => x.id === id);
+    if (!l) return;
+    const cx = l.x + (l.baseWidth * l.scale) / 2;
+    const cy = l.y + (l.baseHeight * l.scale) / 2;
+    const s = Math.max(0.05, Math.min(5, scale));
+    patchLayer(id, {
+      scale: s,
+      x: cx - (l.baseWidth * s) / 2,
+      y: cy - (l.baseHeight * s) / 2,
+    }, false);
+  };
+
+  const centerLayer = (id: string) => {
+    const l = layersRef.current.find((x) => x.id === id);
+    const c = canvasRef.current;
+    if (!l || !c) return;
+    const w = l.baseWidth * l.scale;
+    const h = l.baseHeight * l.scale;
+    patchLayer(id, { x: (c.width - w) / 2, y: (c.height - h) / 2 });
+  };
+
   if (!currentPhotoProject) {
     return (
       <div
@@ -1695,6 +2040,7 @@ export function PhotoEditorPage() {
             { id: 'text', icon: Type, label: t('photoEditor.tools.text'), shortcut: 'T' },
             { id: 'draw', icon: PenTool, label: t('photoEditor.tools.draw'), shortcut: 'B' },
             { id: 'sticker', icon: Sticker, label: t('photoEditor.tools.stickers'), shortcut: 'S' },
+            { id: 'layers', icon: Layers, label: 'Capas', shortcut: 'L' },
           ].map((tool) => (
             <button
               key={tool.id}
@@ -2045,6 +2391,185 @@ export function PhotoEditorPage() {
                   >
                     Restablecer HSL
                   </button>
+                </div>
+
+                {/* Niveles */}
+                <div className="space-y-3 border-t border-gray-200 pt-3 dark:border-dark-border">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Niveles</h5>
+                    <button
+                      onClick={() => setAdjustments((prev) => ({ ...prev, levels: { ...DEFAULT_LEVELS } }))}
+                      className="text-xs text-primary-600 hover:underline"
+                    >
+                      Restablecer
+                    </button>
+                  </div>
+                  {([
+                    ['inBlack', 'Negro de entrada', 0, 254, 1],
+                    ['inWhite', 'Blanco de entrada', 1, 255, 1],
+                    ['gamma', 'Medios (gamma)', 0.1, 3, 0.05],
+                    ['outBlack', 'Negro de salida', 0, 255, 1],
+                    ['outWhite', 'Blanco de salida', 0, 255, 1],
+                  ] as const).map(([key, label, min, max, step]) => (
+                    <div
+                      key={key}
+                      className="space-y-1"
+                      title="Doble clic para restablecer este nivel"
+                      onDoubleClick={() =>
+                        setAdjustments((prev) => ({ ...prev, levels: { ...prev.levels, [key]: (DEFAULT_LEVELS as Record<string, number>)[key] } }))
+                      }
+                    >
+                      <label className="flex items-center justify-between text-xs">
+                        <span>{label}</span>
+                        <span className="font-mono text-gray-500 dark:text-gray-400">
+                          {key === 'gamma' ? adjustments.levels.gamma.toFixed(2) : adjustments.levels[key]}
+                        </span>
+                      </label>
+                      <input
+                        type="range"
+                        aria-label={label}
+                        min={min}
+                        max={max}
+                        step={step}
+                        value={adjustments.levels[key]}
+                        onChange={(e) =>
+                          setAdjustments((prev) => ({ ...prev, levels: { ...prev.levels, [key]: parseFloat(e.target.value) } }))
+                        }
+                        className="slider"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Curvas */}
+                <div className="space-y-2 border-t border-gray-200 pt-3 dark:border-dark-border">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Curvas</h5>
+                    <button
+                      onClick={() => setAdjustments((prev) => ({ ...prev, curve: [...DEFAULT_CURVE] }))}
+                      className="text-xs text-primary-600 hover:underline"
+                    >
+                      Restablecer
+                    </button>
+                  </div>
+                  {(() => {
+                    const lut = buildCurveLut(adjustments.curve);
+                    const pts = Array.from({ length: 33 }, (_, i) => {
+                      const x = i * 8;
+                      const y = lut[Math.min(255, x)];
+                      return `${(x / 255) * 112 + 4},${4 + (1 - y / 255) * 112}`;
+                    }).join(' ');
+                    return (
+                      <svg
+                        viewBox="0 0 120 120"
+                        className="h-32 w-full rounded-lg border border-gray-200 bg-gray-50 text-gray-300 dark:border-dark-border dark:bg-dark-hover dark:text-gray-600"
+                        role="img"
+                        aria-label="Vista previa de la curva"
+                      >
+                        <line x1="4" y1="116" x2="116" y2="4" stroke="currentColor" strokeWidth="1" strokeDasharray="3 3" />
+                        <polyline points={pts} fill="none" stroke="#0ea5e9" strokeWidth="2" />
+                        {adjustments.curve.map((v, i) => (
+                          <circle
+                            key={i}
+                            cx={4 + (i / (adjustments.curve.length - 1)) * 112}
+                            cy={4 + (1 - v / 255) * 112}
+                            r="3"
+                            fill="#0ea5e9"
+                          />
+                        ))}
+                      </svg>
+                    );
+                  })()}
+                  {CURVE_POINT_LABELS.map((lbl, i) => (
+                    <div key={lbl} className="space-y-1">
+                      <label className="flex items-center justify-between text-xs">
+                        <span>{lbl}</span>
+                        <span className="font-mono text-gray-500 dark:text-gray-400">{adjustments.curve[i]}</span>
+                      </label>
+                      <input
+                        type="range"
+                        aria-label={`Curva: ${lbl}`}
+                        min={0}
+                        max={255}
+                        step={1}
+                        value={adjustments.curve[i]}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value);
+                          setAdjustments((prev) => ({ ...prev, curve: prev.curve.map((c, ci) => (ci === i ? val : c)) }));
+                        }}
+                        className="slider"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desenfoque selectivo */}
+                <div className="space-y-3 border-t border-gray-200 pt-3 dark:border-dark-border">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">Desenfoque selectivo</h5>
+                    <button
+                      onClick={() => setAdjustments((prev) => ({ ...prev, selectiveBlur: { ...DEFAULT_SELECTIVE_BLUR } }))}
+                      className="text-xs text-primary-600 hover:underline"
+                    >
+                      Restablecer
+                    </button>
+                  </div>
+                  <label className="flex cursor-pointer items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+                    <input
+                      type="checkbox"
+                      aria-label="Activar desenfoque selectivo"
+                      checked={adjustments.selectiveBlur.enabled}
+                      onChange={(e) =>
+                        setAdjustments((prev) => ({ ...prev, selectiveBlur: { ...prev.selectiveBlur, enabled: e.target.checked } }))
+                      }
+                      className="h-4 w-4 accent-primary-500"
+                    />
+                    Activar desenfoque selectivo
+                  </label>
+                  {([
+                    ['strength', 'Intensidad', 1, 40, 0.5, 'px'],
+                    ['radius', 'Tamaño de la zona', 5, 100, 1, '%'],
+                    ['feather', 'Suavizado del borde', 0, 100, 1, '%'],
+                    ['centerX', 'Centro horizontal', 0, 100, 1, '%'],
+                    ['centerY', 'Centro vertical', 0, 100, 1, '%'],
+                  ] as const).map(([key, label, min, max, step, unit]) => (
+                    <div key={key} className="space-y-1">
+                      <label className="flex items-center justify-between text-xs">
+                        <span>{label}</span>
+                        <span className="font-mono text-gray-500 dark:text-gray-400">
+                          {key === 'strength' ? adjustments.selectiveBlur[key].toFixed(1) : Math.round(adjustments.selectiveBlur[key])}{unit}
+                        </span>
+                      </label>
+                      <input
+                        type="range"
+                        aria-label={label}
+                        min={min}
+                        max={max}
+                        step={step}
+                        value={adjustments.selectiveBlur[key]}
+                        onChange={(e) =>
+                          setAdjustments((prev) => ({
+                            ...prev,
+                            selectiveBlur: { ...prev.selectiveBlur, [key]: parseFloat(e.target.value) },
+                          }))
+                        }
+                        className="slider"
+                      />
+                    </div>
+                  ))}
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+                    <input
+                      type="checkbox"
+                      aria-label="Desenfocar el centro"
+                      checked={adjustments.selectiveBlur.invert}
+                      onChange={(e) =>
+                        setAdjustments((prev) => ({ ...prev, selectiveBlur: { ...prev.selectiveBlur, invert: e.target.checked } }))
+                      }
+                      className="h-4 w-4 accent-primary-500"
+                    />
+                    Desenfocar el centro (si no, se desenfoca el fondo)
+                  </label>
+                  <p className="text-[11px] text-gray-400">Haz clic en la foto para mover el centro.</p>
                 </div>
               </motion.div>
             )}
@@ -2414,6 +2939,187 @@ export function PhotoEditorPage() {
                           </button>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                )}
+              </motion.div>
+            )}
+
+            {activeTool === 'layers' && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                className="panel p-4 space-y-3"
+              >
+                <input
+                  ref={layerInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleLayerFileSelect}
+                  className="hidden"
+                />
+                <button
+                  onClick={() => layerInputRef.current?.click()}
+                  className="w-full btn-secondary justify-center gap-2"
+                >
+                  <Plus className="w-4 h-4" />
+                  Agregar capa
+                </button>
+
+                {selectedLayerId && (() => {
+                  const lay = layers.find((l) => l.id === selectedLayerId);
+                  if (!lay) return null;
+                  return (
+                    <div className="space-y-2 border-t border-gray-200 pt-3 dark:border-dark-border">
+                      <h4 className="font-medium text-gray-900 dark:text-gray-100">Capa seleccionada</h4>
+                      <div>
+                        <label className="label flex items-center justify-between">
+                          <span>Opacidad: {Math.round(lay.opacity * 100)}%</span>
+                        </label>
+                        <input
+                          type="range"
+                          aria-label="Opacidad de la capa"
+                          min={10}
+                          max={100}
+                          step={1}
+                          value={Math.round(lay.opacity * 100)}
+                          onChange={(e) => patchLayer(lay.id, { opacity: parseInt(e.target.value) / 100 }, false)}
+                          onMouseUp={() => commitOverlays({ layers: layersRef.current })}
+                          onBlur={() => commitOverlays({ layers: layersRef.current })}
+                          className="slider"
+                        />
+                      </div>
+                      <div>
+                        <label className="label">Modo de fusión</label>
+                        <select
+                          value={lay.blend}
+                          onChange={(e) => patchLayer(lay.id, { blend: e.target.value as LayerBlend })}
+                          className="input"
+                          aria-label="Modo de fusión de la capa"
+                        >
+                          <option value="normal">Normal</option>
+                          <option value="multiply">Multiplicar</option>
+                          <option value="screen">Trama (aclarar)</option>
+                          <option value="overlay">Superponer</option>
+                          <option value="soft-light">Luz suave</option>
+                          <option value="darken">Oscurecer</option>
+                          <option value="lighten">Aclarar</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="label flex items-center justify-between">
+                          <span>Tamaño: {Math.round(lay.scale * 100)}%</span>
+                        </label>
+                        <input
+                          type="range"
+                          aria-label="Tamaño de la capa"
+                          min={10}
+                          max={300}
+                          step={1}
+                          value={Math.round(lay.scale * 100)}
+                          onChange={(e) => scaleLayer(lay.id, parseInt(e.target.value) / 100)}
+                          onMouseUp={() => commitOverlays({ layers: layersRef.current })}
+                          onBlur={() => commitOverlays({ layers: layersRef.current })}
+                          className="slider"
+                        />
+                      </div>
+                      <div>
+                        <label className="label flex items-center justify-between">
+                          <span>Rotación: {Math.round(lay.rotation)}°</span>
+                        </label>
+                        <input
+                          type="range"
+                          aria-label="Rotación de la capa"
+                          min={-180}
+                          max={180}
+                          step={1}
+                          value={Math.round(lay.rotation)}
+                          onChange={(e) => patchLayer(lay.id, { rotation: parseInt(e.target.value) }, false)}
+                          onMouseUp={() => commitOverlays({ layers: layersRef.current })}
+                          onBlur={() => commitOverlays({ layers: layersRef.current })}
+                          className="slider"
+                        />
+                      </div>
+                      <div className="flex gap-2">
+                        <button onClick={() => centerLayer(lay.id)} className="btn-secondary flex-1 text-sm">Centrar</button>
+                        <button
+                          onClick={() => patchLayer(lay.id, { flipH: !lay.flipH })}
+                          className="btn-secondary flex-1 text-sm"
+                        >
+                          Voltear
+                        </button>
+                      </div>
+                      <button
+                        onClick={() => deleteLayerById(lay.id)}
+                        className="w-full btn-danger text-sm"
+                      >
+                        Eliminar capa
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {layers.length > 0 && (
+                  <div className="border-t border-gray-200 pt-3 dark:border-dark-border">
+                    <h4 className="mb-2 font-medium text-gray-900 dark:text-gray-100">Capas (arriba = encima)</h4>
+                    <div className="space-y-1">
+                      {[...layers].reverse().map((layer) => {
+                        const idx = layers.findIndex((l) => l.id === layer.id);
+                        return (
+                          <div
+                            key={layer.id}
+                            className={`flex items-center gap-1 rounded-lg border px-1.5 py-1 ${
+                              selectedLayerId === layer.id
+                                ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/30'
+                                : 'border-gray-200 dark:border-dark-border'
+                            }`}
+                          >
+                            <button
+                              onClick={() => patchLayer(layer.id, { visible: !layer.visible })}
+                              aria-label={layer.visible ? 'Ocultar capa' : 'Mostrar capa'}
+                              title={layer.visible ? 'Ocultar capa' : 'Mostrar capa'}
+                              className="rounded p-1 text-gray-500 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-hover"
+                            >
+                              {layer.visible ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+                            </button>
+                            <button
+                              onClick={() => setSelectedLayerId(layer.id)}
+                              aria-pressed={selectedLayerId === layer.id}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                            >
+                              <img src={layer.imageData} alt="" className="h-8 w-8 rounded object-cover" />
+                              <span className="min-w-0 truncate text-xs">{layer.name}</span>
+                            </button>
+                            <button
+                              onClick={() => moveLayer(layer.id, 1)}
+                              disabled={idx === layers.length - 1}
+                              aria-label="Subir capa"
+                              title="Subir capa"
+                              className="rounded p-1 text-gray-500 hover:bg-gray-100 disabled:opacity-30 dark:text-gray-300 dark:hover:bg-dark-hover"
+                            >
+                              <ArrowUp className="h-4 w-4" />
+                            </button>
+                            <button
+                              onClick={() => moveLayer(layer.id, -1)}
+                              disabled={idx === 0}
+                              aria-label="Bajar capa"
+                              title="Bajar capa"
+                              className="rounded p-1 text-gray-500 hover:bg-gray-100 disabled:opacity-30 dark:text-gray-300 dark:hover:bg-dark-hover"
+                            >
+                              <ArrowDown className="h-4 w-4" />
+                            </button>
+                            <button
+                              onClick={() => deleteLayerById(layer.id)}
+                              aria-label="Eliminar capa"
+                              title="Eliminar capa"
+                              className="rounded p-1 text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
